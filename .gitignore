@@ -1,0 +1,23 @@
+# 依赖
+node_modules/
+
+# 本机产物：截图里全是浏览记录，绝不能随仓库公开
+shots/
+*.bak-*
+
+# 第三方 Chrome 扩展：版权归各自作者，不能随仓库分发
+extensions/
+
+# 本机配置（程序路径 / 网关端点 / 密钥）。应用实际写在 userData，
+# 这里只是防止有人把调试用的副本提交上来
+openloom.config.json
+mini-arc-keys.json
+.env
+*.log
+
+# 系统与编辑器杂质
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

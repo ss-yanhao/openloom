@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Little Arc</title>
+<link rel="icon" type="image/png" sizes="32x32" href="assets/web/favicon-32x32.png">
+<style>
+  /* Little Arc：小号独立窗口，顶部一条地址栏，别无他物 */
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    display: flex; flex-direction: column; overflow: hidden;
+    font-family: -apple-system, "SF Pro Text", "PingFang SC", sans-serif;
+    background: #f3f3f5; color: #1d1d1f;
+  }
+  #bar {
+    display: flex; align-items: center; gap: 6px;
+    /* 左侧留出 macOS 红绿灯的位置（hiddenInset ~70px），否则后退/前进按钮被压在灯下面 */
+    padding: 10px 10px 8px 78px;
+    -webkit-app-region: drag;
+  }
+  #bar button {
+    width: 26px; height: 24px; flex-shrink: 0;
+    border: none; border-radius: 6px; background: none;
+    font-size: 13px; color: #7c7c82; cursor: pointer;
+    -webkit-app-region: no-drag;
+  }
+  #bar button:hover { background: rgba(0, 0, 0, 0.06); }
+  #urlbar {
+    flex: 1; height: 30px;
+    border: none; border-radius: 9px;
+    background: #e6e6ea; padding: 0 10px;
+    font-size: 12px; outline: none; text-align: center;
+    -webkit-app-region: no-drag;
+  }
+  #urlbar:focus { background: #fff; text-align: left; box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.35); }
+  #stage { flex: 1; position: relative; background: #fff; border-radius: 10px 0 0 0; overflow: hidden; }
+  #stage webview { position: absolute; inset: 0; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+
+  <div id="bar">
+    <button id="back" title="后退">‹</button>
+    <button id="forward" title="前进">›</button>
+    <input id="urlbar" placeholder="搜索或输入网址" spellcheck="false">
+    <!-- Arc 式闭环：看完想留下 → 提升进主窗口新标签 -->
+    <button id="promote" title="在主窗口打开（提升进 OpenLoom）">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+    </button>
+  </div>
+  <div id="stage"></div>
+
+<script>
+  const url = new URLSearchParams(location.search).get('url') || 'https://www.bing.com'
+  const wv = document.createElement('webview')
+  wv.setAttribute('src', url)
+  wv.setAttribute('allowpopups', '')   // 允许 target=_blank 链接（原地打开，见 main.js 路由）
+  document.getElementById('stage').appendChild(wv)
+
+  // 网页内滚动条：原生归零不留白，自绘悬浮条按滚动方向独立显示
+  const SCROLL_CSS = `
+    ::-webkit-scrollbar { width: 0; height: 0; }
+    .masb { position: fixed; z-index: 2147483646; pointer-events: none; opacity: 0; transition: opacity 0.2s; }
+    .masb.on { opacity: 1; }
+    .masb-v { top: 0; right: 0; width: 6px; height: 100%; }
+    .masb-h { left: 0; bottom: 0; height: 6px; width: 100%; }
+    .masb-t { position: absolute; background: rgba(0,0,0,0.28); border-radius: 3px; }
+    .masb-v .masb-t { right: 1px; width: 4px; min-height: 24px; }
+    .masb-h .masb-t { bottom: 1px; height: 4px; min-width: 24px; }
+  `
+  const SCROLL_JS = `
+    (function () {
+      if (window.__maScrollbars) return
+      window.__maScrollbars = true
+      var style = document.createElement('style')
+      style.textContent = ${JSON.stringify(SCROLL_CSS)}
+      document.head.appendChild(style)
+      var v = document.createElement('div'); v.className = 'masb masb-v'
+      var vt = document.createElement('div'); vt.className = 'masb-t'; v.appendChild(vt)
+      var h = document.createElement('div'); h.className = 'masb masb-h'
+      var ht = document.createElement('div'); ht.className = 'masb-t'; h.appendChild(ht)
+      document.body.appendChild(v); document.body.appendChild(h)
+      var se = document.scrollingElement || document.documentElement
+      var lastTop = se.scrollTop, lastLeft = se.scrollLeft, timer
+      function update() {
+        if (se.scrollHeight > se.clientHeight + 1) {
+          var th = Math.max(24, (se.clientHeight / se.scrollHeight) * innerHeight)
+          vt.style.height = th + 'px'
+          vt.style.top = Math.min(innerHeight - th, (se.scrollTop / se.scrollHeight) * innerHeight) + 'px'
+        }
+        if (se.scrollWidth > se.clientWidth + 1) {
+          var tw = Math.max(24, (se.clientWidth / se.scrollWidth) * innerWidth)
+          ht.style.width = tw + 'px'
+          ht.style.left = Math.min(innerWidth - tw, (se.scrollLeft / se.scrollWidth) * innerWidth) + 'px'
+        }
+      }
+      addEventListener('scroll', function () {
+        var dv = se.scrollTop !== lastTop, dh = se.scrollLeft !== lastLeft
+        lastTop = se.scrollTop; lastLeft = se.scrollLeft
+        update()
+        if (dv) v.classList.add('on')
+        if (dh) h.classList.add('on')
+        clearTimeout(timer)
+        timer = setTimeout(function () { v.classList.remove('on'); h.classList.remove('on') }, 600)
+      }, true)
+      addEventListener('resize', update)
+    })()
+  `
+  wv.addEventListener('dom-ready', () => {
+    wv.insertCSS(SCROLL_CSS).catch(() => {})
+    wv.executeJavaScript(SCROLL_JS).catch(() => {})
+  })
+
+  // 加载失败兜底页：不再神秘白屏（代理挂掉 / 断网给明确提示 + 重试按钮）
+  wv.addEventListener('did-fail-load', (e) => {
+    if (!e.isMainFrame || e.errorCode === -3) return   // -3 = 用户中断
+    const isProxy = e.errorDescription === 'ERR_TUNNEL_CONNECTION_FAILED' || e.errorDescription === 'ERR_PROXY_CONNECTION_FAILED'
+    const hint = isProxy
+      ? '本地代理（127.0.0.1:1082）连不上——请检查代理软件是否在运行，或暂时关闭系统代理后重试。'
+      : (e.errorDescription || '加载失败')
+    const html = '<body style="font-family:-apple-system,PingFang SC,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f5f5f7">' +
+      '<div style="text-align:center;max-width:360px;padding:0 24px">' +
+      '<div style="margin-bottom:12px;display:flex;justify-content:center"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#f5a623" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg></div>' +
+      '<div style="font-size:16px;font-weight:600;color:#1d1d1f;margin-bottom:8px">网页无法加载</div>' +
+      '<div style="font-size:13px;color:#6e6e73;line-height:1.6;margin-bottom:18px">' + hint +
+      '<br><span style="font-size:11px;color:#a0a0a6">' + (e.validatedURL || '') + '</span></div>' +
+      '<button onclick="location.replace(decodeURIComponent(\'' + encodeURIComponent(e.validatedURL || '') + '\'))" ' +
+      'style="border:none;border-radius:9px;padding:9px 26px;font-size:13px;background:#0a84ff;color:#fff;cursor:pointer">重试</button>' +
+      '</div></body>'
+    wv.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html))
+  })
+
+  const urlbar = document.getElementById('urlbar')
+  urlbar.value = url
+  let lastTitle = ''
+  // 导航/标题回报主进程：小窗关闭时主窗侧边栏「小窗看过」据此留痕
+  function report() {
+    if (window.littleBridge && /^https?:\/\//.test(urlbar.value)) {
+      window.littleBridge.report({ url: urlbar.value, title: lastTitle })
+    }
+  }
+  wv.addEventListener('page-title-updated', (e) => { lastTitle = e.title; report() })
+  wv.addEventListener('did-navigate', (e) => { urlbar.value = e.url; report() })
+  wv.addEventListener('did-navigate-in-page', (e) => { if (e.url) { urlbar.value = e.url; report() } })
+  wv.addEventListener('dom-ready', report)
+
+  urlbar.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return
+    const v = urlbar.value.trim()
+    if (!v) return
+    const isUrl = /^https?:\/\//.test(v) || (v.includes('.') && !v.includes(' '))
+    const target = isUrl
+      ? (v.startsWith('http') ? v : 'https://' + v)
+      : 'https://www.bing.com/search?q=' + encodeURIComponent(v)
+    wv.loadURL(target)
+    urlbar.blur()
+  })
+
+  document.getElementById('back').onclick = () => wv.goBack()
+  document.getElementById('forward').onclick = () => wv.goForward()
+  // 提升：当前页面进主窗新标签（桥不在时静默忽略，按钮本就是增强功能）
+  document.getElementById('promote').onclick = () => {
+    if (window.littleBridge) window.littleBridge.promote(urlbar.value)
+  }
+  // 关闭 = 原生红绿灯（titleBarStyle hiddenInset 自带），不再放重复的 ✕ 按钮
+</script>
+</body>
+</html>

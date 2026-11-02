@@ -1,0 +1,1132 @@
+// plugins/workbench.js —— AI 工作台（逆向 Chrome GLiC 的映射实现）
+//
+// GLiC 架构 → OpenLoom 落地：
+//   侧边栏壳容器 + 远程 web app        → 抽屉面板壳 + 持久 webview 层（#wb-layer）
+//   glic_cookie_synchronizer          → 不需要：webview 复用主 session + Chrome UA，登录态天然共享
+//   pin/bind 标签（kGlicUnbindOnClose）→ 壳层分享条：绑定/@添加/✕解绑/关标签自动解绑
+//   chrome.glicPrivate（白名单桥）     → 自有 dsh 走一等公民桥（window.__MINIARC_CONTEXT 活态推送）
+//   三方无内部 API                     → 自动注入：上下文自动填进 AI 输入框（无感），复制按钮只做兜底
+//
+// 持久化关键：webview 一经创建永不销毁、永不 reparent（reparent 会触发重载），
+// 只在固定层里 display 切换 → 切 pill/关面板/重启后（session 落盘）会话与登录全保留。
+// 硬性条款（DESIGN.md）：分享条 UI 在壳层，任何工作台呈现完全一致。
+;(function () {
+  if (!window.OpenLoom) return
+
+  const LS_LIST = 'miniarc.plugin.workbench.list'   // 与设置页「AI 工作台」共用
+  const LS_SEED = 'miniarc.plugin.workbench.seed22' // 一次性迁移标记（见 readList）
+  // kind 决定「怎么跟它说话」：web = 网页端转接（共享登录态）/ dsh = 本机 harness / api = 网关
+  const DEFAULT_LIST = [
+    { id: 'dsh', kind: 'dsh', name: 'DeepSeek Harness', url: '' },
+    { id: 'gemini', kind: 'web', name: 'Gemini', url: 'https://gemini.google.com' },
+    { id: 'gw', kind: 'api', name: 'API 网关', url: '' },
+  ]
+
+  function readList() {
+    let v = null
+    try { v = JSON.parse(localStorage.getItem(LS_LIST)) } catch (_e) {}
+    // 键不存在（从来没配过）→ 默认清单；**空数组是用户主动删空的，必须尊重**
+    if (v === null || v === undefined) return DEFAULT_LIST.map(w => ({ ...w }))
+    if (!Array.isArray(v)) return DEFAULT_LIST.map(w => ({ ...w }))
+    // 迁移（2026-10-22）：设置清单成了模型的**唯一真相源**，旧数据补齐 kind；
+    // 「网关」以前是硬编码引擎、不在清单里，补一次（只补一次，用户删掉后不再回来）
+    let dirty = false
+    const out = v.map(w => {
+      const k = w.kind || (w.id === 'dsh' ? 'dsh' : w.id === 'gw' ? 'api' : 'web')
+      // visible 缺省视为可见（旧数据没有这个字段）；isDefault 由设置页维护，全局只认第一条
+      const need = (k !== w.kind) || (w.visible === undefined)
+      if (!need) return w
+      dirty = true
+      return { ...w, kind: k, visible: w.visible !== false }
+    })
+    if (!localStorage.getItem(LS_SEED)) {
+      localStorage.setItem(LS_SEED, '1')
+      if (!out.some(w => w.kind === 'api')) {
+        out.push({ id: 'gw', kind: 'api', name: '网关（API）', url: '' })
+        dirty = true
+      }
+    }
+    if (dirty) { try { localStorage.setItem(LS_LIST, JSON.stringify(out)) } catch (_e) {} }
+    return out
+  }
+
+  // Chrome UA（去掉 Electron 标识）：ChatGPT/Cloudflare 会拒绝 Electron UA（「无法加载你的账户」）
+  const UA = navigator.userAgent.replace(/ Electron\/[\d.]+/, '')
+
+  // AI 输入框选择器（覆盖 ChatGPT / Claude / Gemini / 通用）
+  const INPUT_SELECTORS = [
+    '#prompt-textarea',                              // ChatGPT（contenteditable div）
+    'div.ProseMirror[contenteditable="true"]',       // Claude
+    'rich-textarea .ql-editor',                      // Gemini
+    '.ql-editor[contenteditable="true"]',
+    'div[contenteditable="true"]',
+    'textarea',
+  ]
+
+  let ctx = null            // 宿主能力
+  let bindings = []         // 已共享给 AI 的标签 id（全局一份，跨引擎共用）
+  let ui = null             // 面板 DOM 引用 { host }
+  let layer = null          // 固定层（引擎室 webview 的家，永不可见、只做转接驱动）
+  const slots = new Map()   // 引擎室页面 id -> { wrap, wv }
+
+  // （旧版按页面分存的 bind.* 键已弃用，见 BIND_KEY）
+
+  // 绑定清单全局化（2026-10-20 原生驾驶舱起）：不再按引擎室页面分存，
+  // 绑定是「驾驶舱的上下文选择」，跨引擎共用
+  const BIND_KEY = 'bind.all'
+  function loadBindings() { return ctx.storage.get(BIND_KEY, []) || [] }
+  function saveBindings() { ctx.storage.set(BIND_KEY, bindings) }
+
+  function bindTab(tabId) {
+    if (!bindings.includes(tabId)) bindings.push(tabId)
+    saveBindings()
+    renderShare()
+  }
+  function unbindTab(tabId) {
+    bindings = bindings.filter(x => x !== tabId)
+    saveBindings()
+    renderShare()
+  }
+
+  // 标签关闭 → 自动解绑（GLiC 的 kGlicUnbindOnClose）
+  function onTabClosed(tabId) {
+    if (!bindings.includes(tabId)) return
+    bindings = bindings.filter(x => x !== tabId)
+    saveBindings()
+    renderShare()
+  }
+
+  function faviconImg(fav, title, size) {
+    if (fav) {
+      const img = document.createElement('img')
+      img.src = fav
+      img.onerror = () => {
+        const s = document.createElement('span')
+        s.textContent = (title || '?')[0]
+        s.style.cssText = 'font-weight:700;font-size:9px;width:13px;text-align:center;color:var(--ol-text-tertiary)'
+        img.replaceWith(s)
+      }
+      return img
+    }
+    const s = document.createElement('span')
+    s.textContent = (title || '?')[0]
+    s.style.cssText = 'font-weight:700;width:' + size + 'px;text-align:center;color:var(--ol-text-tertiary);font-size:10px'
+    return s
+  }
+
+  // ===== 共享上下文：composer 上方的**一枚胶囊**（2026-10-22 yanhao 定稿）=====
+  // 胶囊显示「共享 N 个标签页」，点开是勾选列表，勾选即增减（不做解绑小 ✕，不做横条）。
+  // 铁律：同一信息只出现在一个地方——旧的顶部分享条 + composer 芯片行双写已废弃。
+  // 总开关（设置 · AI 工作台 · 标签共享）默认开：关掉 = 胶囊不显示、共享内容也不再随问题附上，
+  // 但已勾选的标签保留在 bindings 里，重新打开即恢复（不做破坏性清理）。
+  const PILL_LS = 'miniarc.plugin.workbench.ctxPill'
+  const pillOn = () => localStorage.getItem(PILL_LS) !== '0'
+  function renderShare() {
+    if (!native || !native.ctxPill) return
+    const on = pillOn()
+    native.ctxPill.style.display = on ? '' : 'none'
+    if (!on) return
+    const n = bindings.length
+    native.ctxPill.classList.toggle('on', n > 0)
+    native.ctxPillLabel.textContent = n ? ('共享 ' + n + ' 个标签页') : '共享页面'
+    native.ctxPill.title = n ? '已共享的标签页 · 点击增减' : '把标签页内容给 AI 看 · 点击选择'
+  }
+
+  // ===== 划词即问（2026-10-22 从「问问 dsh」插件并入工作台）=====
+  // 网页里选中文字 → 选区上方浮出「问问 AI」→ 点击后这段文字成为**一次性引用**：
+  // composer 上方出现引用条，发送时拼进 prompt 开头，发完即清（= Chrome 的 Ask Gemini 语义）。
+  // 为什么并进来：它原本是一个独立插件 + 独立对话面板，等于第二套对话框；实际只有
+  // 「把这段字交给 AI」一个动作，问谁由工作台的模型下拉决定，没理由再开一扇门。
+  const PICK_TAG = '__OL_PICK__'
+  let picked = null                  // { text, title, url } 待发送的选中引用
+  const pickHooked = new WeakSet()   // 每个 webview 只挂一次 console 监听（dom-ready 每次导航都会发）
+
+  // 注入网页的选中监听：选中 → 选区上方浮出「问问 AI」→ 点击经 console 回传外壳。
+  // 通道说明：webview 与外壳之间零依赖的现成通道就是 console-message，用专属前缀防误触。
+  // 收尾函数 __olPickCleanup 是必须的：注入物活在 guest 页面里，壳层的资源回收够不到。
+  const PICK_JS = `
+    (function () {
+      if (window.__olPick) return
+      window.__olPick = true
+      var b = document.createElement('div')
+      b.id = 'ol-pick-btn'
+      b.textContent = '问问 AI'
+      b.style.cssText = 'position:fixed;z-index:2147483647;display:none;padding:5px 12px;border-radius:14px;background:rgba(30,30,32,0.92);color:#fff;font:12px -apple-system,PingFang SC,sans-serif;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,0.25);user-select:none'
+      document.body.appendChild(b)
+      function hide() { b.style.display = 'none' }
+      function onUp() {
+        setTimeout(function () {
+          var s = window.getSelection()
+          var t = s ? String(s).trim() : ''
+          if (!t || t.length < 2) { hide(); return }
+          var r = s.rangeCount ? s.getRangeAt(0).getBoundingClientRect() : null
+          if (!r || (!r.width && !r.height)) { hide(); return }
+          b.style.display = 'block'
+          b.style.left = Math.max(8, Math.min(innerWidth - 90, r.left + r.width / 2 - 34)) + 'px'
+          b.style.top = Math.max(8, r.top - 34) + 'px'
+          b.dataset.text = t.slice(0, 8000)
+        }, 10)
+      }
+      function onDown(e) {
+        e.preventDefault(); e.stopPropagation()
+        console.log('${PICK_TAG}' + JSON.stringify({ text: b.dataset.text || '', title: document.title, url: location.href }))
+        hide()
+      }
+      function onKey(e) { if (e.key === 'Escape') hide() }
+      function onScroll() { hide() }
+      document.addEventListener('mouseup', onUp)
+      b.addEventListener('mousedown', onDown)
+      document.addEventListener('keydown', onKey)
+      window.addEventListener('scroll', onScroll, true)
+      window.__olPickCleanup = function () {
+        try { b.remove() } catch (err) {}
+        document.removeEventListener('mouseup', onUp)
+        document.removeEventListener('keydown', onKey)
+        window.removeEventListener('scroll', onScroll, true)
+        window.__olPick = false
+        window.__olPickCleanup = null
+      }
+    })()
+  `
+
+  function renderPick() {
+    if (!native || !native.quote) return
+    const box = native.quote
+    if (!picked || !picked.text) {
+      box.style.display = 'none'
+      box.textContent = ''
+      return
+    }
+    box.style.display = ''
+    box.textContent = ''
+    box.title = picked.text.slice(0, 400)
+    const mark = document.createElement('span'); mark.className = 'wb-quote-q'; mark.textContent = '“'
+    const txt = document.createElement('span'); txt.className = 'wb-quote-txt'
+    txt.textContent = picked.text.replace(/\s+/g, ' ').trim().slice(0, 160)
+    const x = document.createElement('button'); x.className = 'wb-quote-x'
+    x.textContent = '✕'; x.title = '取消这句引用'
+    x.onclick = () => { picked = null; renderPick(); if (native) native.input.focus() }
+    box.append(mark, txt)
+    if (picked.title) {
+      const src = document.createElement('span'); src.className = 'wb-quote-src'
+      src.textContent = '· ' + picked.title
+      box.appendChild(src)
+    }
+    box.appendChild(x)
+  }
+
+  // 收到网页回传的选中内容：面板没开就打开，然后聚焦输入框等用户提问
+  function applyPick(info) {
+    if (!info || !info.text) return
+    picked = { text: String(info.text), title: info.title || '', url: info.url || '' }
+    const panel = document.getElementById('plugin-panel')
+    const mineOpen = !!(native && native.root && native.root.isConnected && panel && panel.classList.contains('open'))
+    if (!mineOpen) ctx.mountPanel()      // 面板重建 → buildNative 里会 renderPick
+    renderPick()
+    // 面板刚展开时输入框还没拿到焦点（过渡动画中 focus 会被吃掉）→ 下一拍补一次
+    setTimeout(() => {
+      renderPick()
+      if (native) { native.input.focus(); autoGrow(); refreshHero() }
+    }, 90)
+  }
+
+  // 往每个网页注入浮标 + 挂回传监听。注入物在 guest 页面里，壳层回收不到，
+  // 所以脚本自带 __olPickCleanup，停用时由 deactivate 调一次。
+  function injectPick(wv) {
+    if (!wv) return
+    try { wv.executeJavaScript(PICK_JS).catch(() => {}) } catch (_e) {}
+    if (pickHooked.has(wv)) return
+    pickHooked.add(wv)
+    const onMsg = (...a) => {
+      const ev = a[0]
+      const msg = (ev && typeof ev === 'object' && 'message' in ev) ? ev.message
+        : (typeof a[1] === 'string' ? a[1] : '')
+      if (!msg || msg.indexOf(PICK_TAG) < 0) return
+      try { applyPick(JSON.parse(msg.slice(msg.indexOf(PICK_TAG) + PICK_TAG.length))) } catch (_e) {}
+    }
+    wv.addEventListener('console-message', onMsg)
+    const off = () => { try { wv.removeEventListener('console-message', onMsg) } catch (_e) {} }
+    if (ctx && ctx.onDispose) ctx.onDispose(off)
+  }
+
+  // ===== 源文件上传（yanhao 提案 2026-10-19：不搞文字注入，直接把网页源码当附件传给 AI）=====
+  // 原理：Google 系页面的合成事件全被 isTrusted 校验拦死（click/drag/change 实测三连拒），
+  // 唯一通路 = 主进程 sendInputEvent 真实点击（isTrusted=true）打开上传菜单让 input 挂载，
+  // 补丁 HTMLInputElement.click/showPicker 阻止原生文件对话框，然后 DataTransfer 塞 File
+  // （input 的 change 监听不校验 isTrusted）。任一步失败 → 回退文字注入。
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms))
+
+  async function realClick(wv, x, y) {
+    const wcId = wv.getWebContentsId()
+    return ctx.sendWCInput(wcId, [
+      { type: 'mouseMove', x, y },
+      { type: 'mouseDown', x, y, button: 'left', clickCount: 1 },
+      { type: 'mouseUp', x, y, button: 'left', clickCount: 1 },
+    ])
+  }
+
+  // ===== 原生驾驶舱（2026-10-20）：自家对话界面，模型在引擎室转接 =====
+  // 免费模型（网页端）共享 cookie 登录态：注入问题 + 真实点击发送 + DOM 抓回复；
+  // 自定义端（付费）dsh / 网关走主进程 IPC（无 CORS）。上下文半黑箱：绑定标签在
+  // 发送时按规则附上（API 引擎拼进消息 / 网页引擎走 pushAsFile 上传编排）。
+  // ===== 模型清单（2026-10-22 定稿）=====
+  // **单一真相源 = 设置 · AI 工作台里的那张清单**：设置里有什么，模型下拉里就只有什么。
+  // 旧的硬编码三件套（gemini-web / dsh / gw）已废——那正是「设置加了模型但选不到」的根因。
+  const WEB_ADAPTERS = { 'gemini.google.com': 'gemini' }   // 逐站点验证过的网页驱动；其余走通用适配
+  function hostOf(url) {
+    try { return new URL(url).hostname.replace(/^www\./, '') } catch (_e) { return '' }
+  }
+  // 引擎 id 沿用旧值（gemini-web / dsh / gw），历史对话不丢；其余网页模型 = web:<itemId>
+  function engineIdOf(w) {
+    const k = w.kind || 'web'
+    if (k === 'dsh') return 'dsh'
+    if (k === 'api') return 'gw'
+    return w.id === 'gemini' ? 'gemini-web' : ('web:' + w.id)
+  }
+  // 模型下拉的取值：只取「可见」的条目（设置页把某项关掉 = 它不出现在下拉里，但配置还在）
+  function engineList() {
+    return readList().filter(w => w.visible !== false).map(w => {
+      const kind = w.kind || 'web'
+      return {
+        id: engineIdOf(w),
+        kind,
+        itemId: w.id,
+        name: w.name || w.url || w.id,
+        url: w.url || '',
+        isDefault: !!w.isDefault,
+        adapter: kind === 'web' ? (WEB_ADAPTERS[hostOf(w.url)] || 'generic') : '',
+      }
+    })
+  }
+  function engineById(id) { return engineList().find(e => e.id === id) || null }
+  const CHAT_LS = 'miniarc.plugin.workbench.chat'
+  let curEngine = null
+  let native = null        // { root, msgs, flow, ctxPill, input, send, plus, model, modelLabel }
+  let busyEngine = null    // 正在生成的引擎 id
+  let gwSink = null        // 网关流式分片去向（当前 ai 消息行）
+  // 任务岛（2026-10-26）：回答期间岛上有进度，结束时变绿收回。
+  // 它是「正在跑」的唯一可见处——面板被收起后仍然看得见，这是重点
+  let liveAct = null
+  let liveName = ''
+  let liveTick = 0
+
+  const chatStore = () => { try { return JSON.parse(localStorage.getItem(CHAT_LS)) || {} } catch (_e) { return {} } }
+  const chatOf = (eng) => chatStore()[eng] || []
+  function chatPush(eng, msg) {
+    const all = chatStore()
+    const arr = all[eng] || []
+    arr.push(msg)
+    if (arr.length > 60) arr.splice(0, arr.length - 60)
+    all[eng] = arr
+    try { localStorage.setItem(CHAT_LS, JSON.stringify(all)) } catch (_e) {}
+  }
+
+  // 上下文规则（v3，2026-10-22）：共享标签 → **结构化页面摘要**，不再塞整页源码。
+  // 旧做法把 120K~1.5MB 的 HTML 拼进 prompt / 当附件上传：一次问答就吃掉大半上下文，
+  // 网页引擎还得走「补丁 input + 真实点击 + 塞 File」的上传编排（慢且脆）。
+  // 现在单页摘要封顶 ~6000 字，AI 需要更细时再按 @N 引用去取（控制面已具备）。
+  // v3.1（同日）：划词引用是**独立的第一等上下文**——用户主动选的，不受共享胶囊总开关
+  // 约束（那个开关管的是"把标签页给 AI 看"，不是"我刚选中的这句"）。
+  async function ctxBlockForPrompt() {
+    const parts = []
+    let pages = 0
+    if (picked && picked.text) {
+      parts.push('[用户在网页中选中的内容' + (picked.title ? ' · 来自「' + picked.title + '」' : '') + ']\n«' +
+        picked.text.slice(0, 8000) + '»')
+    }
+    if (bindings.length && pillOn()) {
+      for (const id of bindings) {
+        try {
+          const d = await ctx.getTabDigest(id)
+          if (!d) continue
+          parts.push('【页面】' + (d.title || '无标题') + '\nURL: ' + (d.url || '') + '\n' +
+            (d.selection ? '用户选中的文字：' + d.selection + '\n' : '') +
+            '正文摘要：\n' + (d.text || '（拿不到正文）'))
+          pages++
+        } catch (_e) {}
+      }
+    }
+    if (!parts.length) return ''
+    const head = pages
+      ? '[以下是用户共享给你的页面上下文，由 OpenLoom 自动附上。需要更细的细节时可以直接让我再取]\n\n'
+      : '[以下是用户在网页中主动选中的内容，请围绕它回答]\n\n'
+    return head + parts.join('\n\n———\n\n') + '\n\n———\n\n'
+  }
+
+  // ---- 极简 markdown（原生 DOM，不 innerHTML 不可信文本；代码块/行内码/粗体）----
+  function mdInline(parent, text) {
+    const re = /(`[^`]+`|\*\*[^*]+\*\*)/g
+    let last = 0, m
+    while ((m = re.exec(text))) {
+      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)))
+      const tok = m[0]
+      if (tok.startsWith('`')) { const c = document.createElement('code'); c.textContent = tok.slice(1, -1); parent.appendChild(c) }
+      else { const b = document.createElement('b'); b.textContent = tok.slice(2, -2); parent.appendChild(b) }
+      last = m.index + tok.length
+    }
+    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)))
+  }
+  function mdRender(text) {
+    const frag = document.createDocumentFragment()
+    const chunks = String(text || '').split('```')
+    chunks.forEach((chunk, i) => {
+      if (i % 2 === 1) {   // 代码块（首行可带语言名）
+        const lines = chunk.replace(/^\n/, '').split('\n')
+        if (lines.length && /^[a-z0-9+#-]{0,16}$/i.test(lines[0].trim())) lines.shift()
+        const pre = document.createElement('pre')
+        const code = document.createElement('code')
+        code.textContent = lines.join('\n')
+        pre.appendChild(code)
+        frag.appendChild(pre)
+      } else if (chunk) {
+        mdInline(frag, chunk)
+      }
+    })
+    return frag
+  }
+
+  // ---- 原生 UI 渲染（Gemini 版式 v2，2026-10-21）----
+  // 消息区：.wb-msgs（滚动容器，挂 overlay 滚动条）> .wb-flow（内容层）
+  //   —— renderHistory 只清 flow，自绘滚动条的 overlay 挂在外层不会被删（项目硬性条款）
+  // 入口收敛：原来散在顶部的「复制上下文 / 刷新共享 / 引擎切换 / 查看网页」全部进
+  //   composer 的 + 菜单与模型下拉，面板里不再有多余横条（割裂感的来源）
+  const SPARK = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.2l2 5.9a4 4 0 0 0 2.5 2.5l5.9 2-5.9 2a4 4 0 0 0-2.5 2.5l-2 5.9-2-5.9a4 4 0 0 0-2.5-2.5l-5.9-2 5.9-2A4 4 0 0 0 10 8.1z"/></svg>'
+  // 页面引用行的链接图标（线性、跟 SPARK 同一套描边风格；不用 emoji 免得彩色方块）
+  const WB_LINK_ICO = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1-1"/></svg>'
+  const ICO = {
+    link: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 15l6-6"/><path d="M11 6l1-1a4 4 0 0 1 6 6l-1 1"/><path d="M13 18l-1 1a4 4 0 0 1-6-6l1-1"/></svg>',
+    copy: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>',
+    refresh: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>',
+    eye: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+    external: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
+    plus: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+    compose: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.6 3.4a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  }
+
+  let wbMenu = null
+
+  function scrollBottom() {
+    if (!native) return
+    native.msgs.scrollTop = native.msgs.scrollHeight
+  }
+  function refreshHero() {
+    if (!native) return
+    // 有消息 / 正在输入 → 收掉空态标题（和 Gemini 首页一致：一落字就收起大标题）
+    const hide = native.flow.children.length > 0 || !!native.input.value.trim()
+    native.root.classList.toggle('has-msgs', hide)
+  }
+
+  function setBusy(eng, on) {
+    busyEngine = on ? eng : (busyEngine === eng ? null : busyEngine)
+    if (!native) return
+    native.model.classList.toggle('busy', !!busyEngine)
+    native.send.disabled = !!busyEngine
+  }
+
+  // 消息：user = 右对齐浅灰气泡；ai = 无气泡铺满 + spark 图标（Gemini 的读法）
+  // quote（可选）= 这条消息引用了哪段网页文字：气泡里先摆一段竖线引用，再写问题
+  function addMsg(role, text, attaches, quote) {
+    const row = document.createElement('div')
+    row.className = 'wb-row ' + role
+    const body = document.createElement('div')
+    body.className = role === 'user' ? 'wb-bubble' : 'wb-body'
+    if (quote && quote.text) {
+      const q = document.createElement('div')
+      q.className = 'wb-quote-msg'
+      q.textContent = '“' + quote.text.replace(/\s+/g, ' ').trim() + '”'
+      body.appendChild(q)
+    }
+    if (attaches && attaches.length) {
+      const tabs = ctx.getTabs() || []
+      // 页面引用做成一行小灰标签（不是 emoji + <br>：那样每条消息都多出一条空行，
+      // 气泡高度虚高，也是之前「割裂」观感的一部分）
+      const ctxLine = document.createElement('div')
+      ctxLine.className = 'wb-ctx'
+      for (const id of attaches) {
+        const t = tabs.find(x => x.id === id)
+        if (!t) continue
+        const chip = document.createElement('span')
+        chip.className = 'wb-att'
+        chip.innerHTML = WB_LINK_ICO
+        const lbl = document.createElement('span')
+        lbl.textContent = t.title || t.url || '标签页'
+        chip.appendChild(lbl)
+        ctxLine.appendChild(chip)
+      }
+      if (ctxLine.children.length) body.appendChild(ctxLine)
+    }
+    if (text) body.appendChild(mdRender(text))
+    if (role === 'user') {
+      row.appendChild(body)
+    } else {
+      const sp = document.createElement('div')
+      sp.className = 'wb-spark'
+      sp.innerHTML = SPARK
+      row.append(sp, body)
+    }
+    native.flow.appendChild(row)
+    refreshHero()
+    scrollBottom()
+    return { row, body }
+  }
+  function setAiText(aiRow, text, streaming) {
+    aiRow.body.innerHTML = ''
+    aiRow.body.appendChild(mdRender(text))
+    if (streaming) {
+      const caret = document.createElement('span')
+      caret.className = 'wb-caret'
+      aiRow.body.appendChild(caret)
+    }
+    scrollBottom()
+  }
+  function aiErr(aiRow, msg) {
+    setAiText(aiRow, '')
+    const e = document.createElement('span')
+    e.className = 'wb-err'
+    e.textContent = '⚠ ' + msg
+    aiRow.body.appendChild(e)
+  }
+
+  // ---- 浮层菜单（+ 与模型共用；fixed 挂 body，z 走 --z-float）----
+  function ensureMenu() {
+    if (wbMenu) return wbMenu
+    wbMenu = document.createElement('div')
+    wbMenu.id = 'wb-menu'
+    document.body.appendChild(wbMenu)
+    const onDown = (e) => {
+      if (!wbMenu || !wbMenu.classList.contains('open')) return
+      if (wbMenu.contains(e.target)) return
+      if (e.target.closest && e.target.closest('.wb-model, .wb-ctxpill')) return
+      closeMenu()
+    }
+    const onResize = () => closeMenu()
+    document.addEventListener('mousedown', onDown, true)
+    window.addEventListener('resize', onResize)
+    // 菜单是插件自己的浮层：停用时随 wbMenu 一起撤。不登记的话，启停几次就叠几套监听
+    if (ctx && ctx.onDispose) ctx.onDispose(() => {
+      document.removeEventListener('mousedown', onDown, true)
+      window.removeEventListener('resize', onResize)
+    })
+    return wbMenu
+  }
+  function closeMenu() { if (wbMenu) wbMenu.classList.remove('open') }
+  function openMenu(items, anchor) {
+    const m = ensureMenu()
+    m.innerHTML = ''
+    for (const it of items) {
+      if (it.sep) { const d = document.createElement('div'); d.className = 'wb-sep'; m.appendChild(d); continue }
+      if (it.head) { const h = document.createElement('div'); h.className = 'wb-menu-h'; h.textContent = it.head; m.appendChild(h); continue }
+      const b = document.createElement('button')
+      const ico = document.createElement('span'); ico.className = 'ico'; ico.innerHTML = it.icon || ''
+      const lab = document.createElement('span'); lab.textContent = it.label
+      b.append(ico, lab)
+      if (it.check) { const c = document.createElement('span'); c.className = 'chk'; c.textContent = '✓'; b.appendChild(c) }
+      b.onclick = () => { closeMenu(); if (it.run) it.run() }
+      m.appendChild(b)
+    }
+    m.classList.add('open')
+    const r = anchor.getBoundingClientRect()
+    const mw = m.offsetWidth, mh = m.offsetHeight
+    const left = Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - mw - 8))
+    let top = r.top - mh - 8
+    if (top < 8) top = Math.min(r.bottom + 8, Math.max(8, window.innerHeight - mh - 8))
+    m.style.left = left + 'px'
+    m.style.top = top + 'px'
+  }
+
+  function engDot(e) {
+    const c = e.kind === 'web' ? '#4285f4' : (e.kind === 'api' ? '#34c759' : '#1d1d1f')
+    return '<span style="width:7px;height:7px;border-radius:50%;display:block;background:' + c + '"></span>'
+  }
+
+  // ---- 模型下拉：**只做一件事 —— 选模型**（2026-10-22 yanhao 定稿）----
+  // 清单完全来自设置页，别在这里硬编码任何模型；条目顺序 = 设置里的顺序。
+  function renderModel() {
+    if (!native) return
+    const list = engineList()
+    const eng = list.find(e => e.id === curEngine) || list[0] || null
+    native.modelLabel.textContent = eng ? eng.name : '没有模型'
+    native.model.title = eng ? ('当前模型：' + eng.name + ' · 点击切换') : '设置 → AI 工作台 里添加模型'
+    native.model.classList.toggle('busy', !!busyEngine)
+  }
+  function openModelMenu() {
+    const list = engineList()
+    if (!list.length) { ctx.notify('还没有模型 · 到 设置 → AI 工作台 里添加'); return }
+    const items = [{ head: '选择模型' }]
+    for (const e of list) {
+      items.push({ label: e.name, icon: engDot(e), check: e.id === curEngine, run: () => setEngine(e.id) })
+    }
+    openMenu(items, native.model)
+  }
+
+  // 共享胶囊点开：所有打开的标签一键勾选增减（可多选，不关闭菜单）
+  function openBindMenu() {
+    if (!pillOn()) { ctx.notify('共享胶囊已关闭 · 到 设置 → AI 工作台 里打开'); return }
+    const tabs = (ctx.getTabs() || []).filter(t => !t.unloaded)
+    if (!tabs.length) { ctx.notify('没有打开的标签'); return }
+    const items = [{ head: '共享给 AI 的标签页' }]
+    for (const t of tabs.slice(0, 12)) {
+      const on = bindings.includes(t.id)
+      items.push({
+        label: (t.title || t.url || '标签页').slice(0, 34),
+        icon: '<span style="width:7px;height:7px;border-radius:50%;display:block;background:' + (on ? '#34c759' : 'var(--ol-line-strong)') + '"></span>',
+        check: on,
+        keep: true,
+        run: () => {
+          if (on) unbindTab(t.id); else bindTab(t.id)
+          renderShare()
+          openBindMenu()   // 重开菜单：勾选状态即时刷新，可以连着点几个
+        },
+      })
+    }
+    if (bindings.length) {
+      items.push({ sep: true })
+      items.push({
+        label: '全部取消共享', icon: ICO.link, run: () => { bindings = []; saveBindings(); renderShare() },
+      })
+    }
+    openMenu(items, native.ctxPill)
+  }
+
+  function clearChat() {
+    if (!curEngine) return
+    const all = chatStore()
+    all[curEngine] = []
+    try { localStorage.setItem(CHAT_LS, JSON.stringify(all)) } catch (_e) {}
+    renderHistory()
+    if (native) native.input.focus()
+  }
+
+  function renderHistory() {
+    if (!native) return
+    native.flow.innerHTML = ''     // 只清内容层：外层的自绘滚动条不能被一起清掉
+    for (const m of chatOf(curEngine)) addMsg(m.role, m.text, m.attaches, m.quote)
+    refreshHero()
+    scrollBottom()
+  }
+
+  // 切模型：id 必须还在「可见清单」里；不在（被删/被隐藏）就回落到默认模型 → 第一个
+  function setEngine(id) {
+    const list = engineList()
+    const eng = list.find(e => e.id === id) || list.find(e => e.isDefault) || list[0] || null
+    curEngine = eng ? eng.id : null
+    ctx.storage.set('engine', curEngine)
+    renderModel()
+    renderHistory()
+    // 网页模型：先把它的引擎室 webview 备好（共享登录态），发送时直接驱动
+    if (eng && eng.kind === 'web' && eng.url) ensureSlot({ id: eng.itemId, url: eng.url })
+  }
+
+  // 设置页改可见性 / 默认模型（订阅式设置：每条模型是一个"订阅项"）
+  function writeList(next) {
+    try { localStorage.setItem(LS_LIST, JSON.stringify(next)) } catch (_e) {}
+    ctx.storage.set('listRev', Date.now())
+    if (native) renderModel()
+  }
+  function setVisible(itemId, on) {
+    const list = readList().map(w => w.id === itemId ? { ...w, visible: !!on } : w)
+    writeList(list)
+  }
+  function setDefault(itemId) {
+    const list = readList().map(w => ({ ...w, isDefault: w.id === itemId }))
+    writeList(list)
+  }
+
+  // ---- 三引擎发送 ----
+  async function sendDsh(text, aiRow) {
+    const blk = await ctxBlockForPrompt()
+    const r = await window.shellBridge.dshAsk(blk ? blk + text : text)
+    if (r && r.ok) {
+      setAiText(aiRow, r.answer, false)
+      chatPush('dsh', { role: 'ai', text: r.answer, ts: Date.now() })
+      if (liveAct) liveAct.done('已生成 ' + r.answer.length + ' 字')
+    } else {
+      aiErr(aiRow, (r && r.error) || 'dsh 无响应')
+      if (liveAct) liveAct.fail((r && r.error) || 'dsh 无响应')
+    }
+  }
+
+  async function sendGw(text, aiRow) {
+    const ctxBlock = await ctxBlockForPrompt()
+    // 坑（2026-10-22 抓请求体才发现）：sendMessage 在调这里**之前**已经把本轮问题
+    // chatPush 进历史，所以 chatOf('gw') 末尾就是当前这句。直接 slice(-12) 会把问题
+    // 以两条连续 user 消息发出去（token 浪费 + 模型可能当作重复追问）。
+    // 这里把末尾那条「与当前问题同文的 user」摘掉，问题只由下面的 push 提供一次。
+    const hist = chatOf('gw').slice()
+    const last = hist[hist.length - 1]
+    if (last && last.role === 'user' && last.text === text) hist.pop()
+    const history = hist.slice(-12).map(m => ({ role: m.role === 'ai' ? 'assistant' : 'user', content: m.text }))
+    const messages = []
+    if (ctxBlock) messages.push({ role: 'user', content: ctxBlock + '（以上为自动附上的页面上下文，无需复述）' })
+    messages.push(...history)
+    messages.push({ role: 'user', content: text })
+    let acc = ''
+    let done = false
+    const wrapChunk = (delta) => {
+      if (done) return
+      acc += delta
+      if (gwSink === aiRow) setAiText(aiRow, acc, true)
+      // 岛上的字数每 400ms 刷一次：分片是毫秒级的，每个分片都写 DOM 等于让岛一直重排
+      if (liveAct && Date.now() - liveTick > 400) {
+        liveTick = Date.now()
+        liveAct.update({ detail: liveName + ' · 已生成 ' + acc.length + ' 字' })
+      }
+    }
+    const wrapDone = (info) => {
+      if (done) return
+      done = true
+      native._gwChunkHandlers.delete(wrapChunk)
+      native._gwDoneHandlers.delete(wrapDone)
+      if (info && info.ok) {
+        if (gwSink === aiRow) gwSink = null
+        setAiText(aiRow, acc, false)
+        if (acc) chatPush('gw', { role: 'ai', text: acc, ts: Date.now() })
+        if (liveAct) liveAct.done('已生成 ' + acc.length + ' 字')
+      } else {
+        aiErr(aiRow, (info && info.error) || '网关无响应')
+        if (liveAct) liveAct.fail((info && info.error) || '网关无响应')
+      }
+    }
+    gwSink = aiRow
+    native._gwChunkHandlers.add(wrapChunk)
+    native._gwDoneHandlers.add(wrapDone)
+    window.shellBridge.gwChat({ messages })
+  }
+
+  // ===== 网页模型驱动脚本（fill / send / scrape 三段，按 adapter 取表）=====
+  // gemini = 逐站点验证过的适配器；generic = 通用兜底（INPUT_SELECTORS + 猜发送键 + assistant 节点）
+  const JS_GEMINI_SEND_BTN =
+    '(function(){const btns=[...document.querySelectorAll("button")].filter(b=>b.getClientRects().length);' +
+    'const btn=btns.find(b=>/发送/.test(b.getAttribute("aria-label")||""));' +
+    'if(!btn)return{ok:false,why:"no-send-btn"};' +
+    'const r=btn.getBoundingClientRect();' +
+    'return{ok:true,x:r.left+r.width/2,y:r.top+r.height/2}})()'
+
+  function jsGeminiFill(text) {
+    const json = JSON.stringify(text)
+    return '(function(){try{' +
+      'const el=document.querySelector(".ql-editor[contenteditable=true]");' +
+      'if(!el)return{ok:false,why:"no-editor"};' +
+      'el.focus();' +
+      'document.execCommand("selectAll",false,null);' +
+      'document.execCommand("delete",false,null);' +
+      'document.execCommand("insertText",false,' + JSON.stringify(json) + ');' +
+      'el.dispatchEvent(new Event("input",{bubbles:true}));' +
+      'return{ok:true}' +
+      '}catch(e){return{ok:false,why:"err:"+e.message}}})()'
+  }
+
+  const JS_GEMINI_SCRAPE =
+    '(function(){const nodes=[...document.querySelectorAll("model-response, .model-response, message-content")];' +
+    'const last=nodes[nodes.length-1];' +
+    'return{text:last?(last.innerText||""):"", count:nodes.length}})()'
+
+  // 通用填充：textarea / input 走原生 value setter（React 受控组件才认），contenteditable 走 execCommand
+  function jsGenericFill(text) {
+    return '(function(){try{var sels=' + JSON.stringify(INPUT_SELECTORS) + ';var el=null;' +
+      'for(var i=0;i<sels.length;i++){var c=document.querySelector(sels[i]);' +
+      'if(c&&c.getClientRects().length){el=c;break}}' +
+      'if(!el)return{ok:false,why:"no-editor"};' +
+      'el.focus();' +
+      'if(el.tagName==="TEXTAREA"||el.tagName==="INPUT"){' +
+      'var proto=el.tagName==="TEXTAREA"?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;' +
+      'var d=Object.getOwnPropertyDescriptor(proto,"value");d.set.call(el,' + JSON.stringify(text) + ')}' +
+      'else{document.execCommand("selectAll",false,null);' +
+      'document.execCommand("insertText",false,' + JSON.stringify(text) + ')}' +
+      'el.dispatchEvent(new Event("input",{bubbles:true}));' +
+      'return{ok:true}}catch(e){return{ok:false,why:"err:"+e.message}}})()'
+  }
+
+  const JS_GENERIC_SEND_BTN =
+    '(function(){var bs=[].slice.call(document.querySelectorAll("button")).filter(function(b){return b.getClientRects().length&&!b.disabled});' +
+    'var b=bs.find(function(x){var l=(x.getAttribute("aria-label")||"")+" "+(x.getAttribute("data-testid")||"")+" "+(x.textContent||"");' +
+    'return /send|发送|submit/i.test(l)});' +
+    'if(!b)return{ok:false,why:"no-send-btn"};var r=b.getBoundingClientRect();' +
+    'return{ok:true,x:r.left+r.width/2,y:r.top+r.height/2}})()'
+
+  const JS_GENERIC_SCRAPE =
+    '(function(){var sels=["[data-message-author-role=assistant]","model-response","message-content",".font-claude-message"];' +
+    'var best=null;for(var i=0;i<sels.length;i++){var ns=document.querySelectorAll(sels[i]);' +
+    'if(ns.length){var n=ns[ns.length-1];var t=(n.innerText||"").trim();if(t){best=n;break}}}' +
+    'return{text:best?(best.innerText||""):""}})()'
+
+  function webScripts(adapter) {
+    if (adapter === 'gemini') return { fill: jsGeminiFill, send: JS_GEMINI_SEND_BTN, scrape: JS_GEMINI_SCRAPE }
+    return { fill: jsGenericFill, send: JS_GENERIC_SEND_BTN, scrape: JS_GENERIC_SCRAPE }
+  }
+
+  // 网页模型首次使用时 webview 可能还在加载：等 dom-ready（超时也继续，交给后面报错）
+  async function waitSlotLoaded(s, ms) {
+    if (!s || s.ready) return
+    await new Promise((res) => {
+      let done = false
+      const fin = () => {
+        if (done) return
+        done = true
+        try { s.wv.removeEventListener('dom-ready', fin) } catch (_e) {}
+        res()
+      }
+      try { s.wv.addEventListener('dom-ready', fin) } catch (_e) { fin() }
+      setTimeout(fin, ms || 12000)
+    })
+  }
+
+  // 网页模型发送：备好引擎室 webview → 填问题 → 真实点击发送 → 轮询抓回复
+  async function sendWeb(eng, text, aiRow) {
+    const cfg = readList().find(w => w.id === eng.itemId)
+    if (!cfg) throw new Error('模型清单里找不到「' + eng.name + '」')
+    const s = ensureSlot({ id: eng.itemId, url: cfg.url })
+    const js = webScripts(eng.adapter)
+    // 被遮挡窗口的 guest 输入路由停摆（真实点击会全部丢失）——驱动前先置前窗口
+    try { window.shellBridge.focusWindow() } catch (_e) {}
+    await waitSlotLoaded(s, 12000)
+    await new Promise(r => setTimeout(r, 400))
+    // 驱动期间必须「真在屏上」：visibility:hidden / -9999px / opacity:0 三种隐藏态，
+    // sendInputEvent 真实点击全部路由不进 guest（2026-10-20 实测三连拒）——
+    // 最终解法 = slot 全可见 + 原位盖品牌遮罩（z 206）：用户看遮罩，guest 全权重输入
+    const savedCss = s.wrap.style.cssText
+    Object.assign(s.wrap.style, { visibility: 'visible', opacity: '1', pointerEvents: 'none' })
+    // 显式贴 host 区（引擎室 webview 只在驱动瞬间占用面板区域，其余时间永远在屏外）
+    if (ui) {
+      const hr = ui.host.getBoundingClientRect()
+      Object.assign(s.wrap.style, { left: hr.left + 'px', top: hr.top + 'px', width: hr.width + 'px', height: hr.height + 'px' })
+    }
+    const cover = document.createElement('div')
+    cover.style.cssText = 'position:fixed;z-index:calc(var(--z-panel-web) + 2);background:var(--ol-bg);display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--ol-text-tertiary);border-radius:10px'
+    cover.textContent = '引擎转接中…'
+    document.body.appendChild(cover)
+    const coverFit = () => {
+      if (!ui) return
+      const r = ui.host.getBoundingClientRect()
+      Object.assign(cover.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' })
+    }
+    coverFit()
+    try {
+      // 共享标签 / 划词引用 → 摘要文本直接并进问题（不再上传整页源码：附件编排慢且脆，
+      // 一个 1.5MB HTML 对 8K 上下文的模型也是纯浪费）。摘要 ~6K 字/页，稳。
+      // 无绑定也可能有划词引用 → 这里不再用 bindings.length 做前置判断
+      const blk = await ctxBlockForPrompt()
+      if (blk) text = blk + text
+      const fill = await s.wv.executeJavaScript(js.fill(text), false)
+      if (!fill || !fill.ok) throw new Error('填入失败：' + (fill && fill.why))
+      await new Promise(r => setTimeout(r, 400))
+      const btn = await s.wv.executeJavaScript(js.send, false)
+      if (!btn || !btn.ok) throw new Error('找不到发送按钮（该站点可能还没适配）')
+      await realClick(s.wv, btn.x, btn.y)
+      // 轮询抓回复：文本增长中持续渲染，连续 4 轮（1.4s）不变且非空 → 完成
+      let last = '', stable = 0, first = null
+      for (let i = 0; i < 340; i++) {
+        await new Promise(r => setTimeout(r, 350))
+        const sc = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
+        const t = sc ? (sc.text || '').trim() : ''
+        if (t && t !== last) {
+          if (first === null) first = Date.now()
+          last = t
+          stable = 0
+          setAiText(aiRow, t, true)
+        } else if (t) {
+          stable++
+          if (stable >= 4 && Date.now() - first > 1500) break
+        }
+      }
+      setAiText(aiRow, last, false)
+      if (last) chatPush(eng.id, { role: 'ai', text: last, ts: Date.now() })
+      else throw new Error('未抓到回复（页面结构可能变了）')
+      if (liveAct) liveAct.done('已生成 ' + last.length + ' 字')
+    } finally {
+      s.wrap.style.cssText = savedCss
+      cover.remove()
+    }
+  }
+
+  async function sendMessage() {
+    const text = native.input.value.trim()
+    if (!text || busyEngine) return
+    const eng = engineById(curEngine)   // 驱动方式由模型条目的 kind 决定，不再是三个 if 硬编码
+    if (!eng) { ctx.notify('还没有模型 · 到 设置 → AI 工作台 里添加'); return }
+    native.input.value = ''
+    autoGrow()
+    const attaches = pillOn() ? bindings.slice() : []
+    const quote = picked ? { text: picked.text, title: picked.title, url: picked.url } : null
+    addMsg('user', text, attaches, quote)
+    chatPush(curEngine, { role: 'user', text, attaches, quote, ts: Date.now() })
+    const aiRow = addMsg('ai', '')
+    setBusy(curEngine, true)
+    liveName = eng.name || 'AI'
+    liveAct = ctx.activity({ id: 'wb:' + curEngine, title: 'AI 正在回答', detail: liveName })
+    try {
+      if (eng.kind === 'dsh') await sendDsh(text, aiRow)
+      else if (eng.kind === 'api') await sendGw(text, aiRow)
+      else await sendWeb(eng, text, aiRow)
+    } catch (e) {
+      aiErr(aiRow, e.message || String(e))
+      // 网页模型这种同步抛错的路径：岛也得跟着收（否则会一直转圈）
+      if (liveAct && liveAct.state === 'running') liveAct.fail(e.message || String(e))
+    }
+    // 引用是一发一清的：send* 内部才读 picked（拼 prompt），所以清在这里而不是发之前
+    finally { picked = null; renderPick() }
+    setBusy(curEngine, false)
+  }
+
+  function autoGrow() {
+    native.input.style.height = 'auto'
+    native.input.style.height = Math.min(native.input.scrollHeight, 110) + 'px'
+  }
+
+  function buildNative(host) {
+    const root = document.createElement('div')
+    root.className = 'wb-native'
+
+    // 空态 hero：绝对定位，不占文档流；有消息即折叠（.has-msgs）
+    const hero = document.createElement('div')
+    hero.className = 'wb-hero'
+    hero.innerHTML = '<div class="h1">你好</div>' +
+      '<div class="sub">问问 OpenLoom，或者让它先看看你正在浏览的页面</div>' +
+      '<div class="sugs">' +
+        '<button class="sug" data-q="用一句话概括这个页面的内容">概括当前页面</button>' +
+        '<button class="sug" data-q="把这个页面里的要点整理成清单">整理要点</button>' +
+      '</div>'
+
+    // 消息区：外层滚动容器（挂自绘滚动条）+ 内层 flow（重绘只清这层）
+    const msgs = document.createElement('div')
+    msgs.className = 'wb-msgs'
+    const flow = document.createElement('div')
+    flow.className = 'wb-flow'
+    msgs.appendChild(flow)
+
+    // 底部 dock：共享胶囊（对话区上方）+ 胶囊 composer + 免责声明
+    const dock = document.createElement('div')
+    dock.className = 'wb-dock'
+    const ctxPill = document.createElement('button')
+    ctxPill.className = 'wb-ctxpill'
+    ctxPill.innerHTML = '<span class="wb-ctxpill-ico">' +
+      '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 15l6-6"/><path d="M11 6l1-1a4 4 0 0 1 6 6l-1 1"/><path d="M13 18l-1 1a4 4 0 0 1-6-6l1-1"/></svg>' +
+      '</span><span class="wb-ctxpill-lbl"></span>' +
+      '<svg class="wb-ctxpill-cv" width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>'
+    const composer = document.createElement('div')
+    composer.className = 'wb-composer'
+    // 划词引用条：默认收起，网页里选中文字点「问问 AI」后才出现（一次性，发完即清）
+    const quoteEl = document.createElement('div')
+    quoteEl.className = 'wb-quote'
+    quoteEl.style.display = 'none'
+    const input = document.createElement('textarea')
+    input.className = 'wb-input'
+    input.rows = 1
+    input.placeholder = '问问 OpenLoom'
+    const tools = document.createElement('div')
+    tools.className = 'wb-tools'
+    // 2026-10-22：`+` 键撤掉。它的语境（选共享标签 / 复制上下文 / 在网页中打开 / 新对话）
+    // 已经各有归属——共享胶囊、/snapshot、设置页「小窗登录 + 直达」、面板标题栏「新对话」。
+    // 一个说不清用途的 + 只会让人点开又退出去。
+    const model = document.createElement('button')
+    model.className = 'wb-model'
+    model.innerHTML = '<span class="dot"></span><span class="lbl"></span>' +
+      '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>'
+    const send = document.createElement('button')
+    send.className = 'wb-send'
+    send.title = '发送'
+    send.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>'
+    tools.append(model, send)
+    composer.append(input, tools)
+    const disclaimer = document.createElement('div')
+    disclaimer.className = 'wb-disclaimer'
+    disclaimer.textContent = '内容由 AI 生成，请核查重要信息'
+    dock.append(ctxPill, quoteEl, composer, disclaimer)
+
+    root.append(hero, msgs, dock)
+    host.appendChild(root)
+
+    native = {
+      root, hero, msgs, flow, ctxPill, quote: quoteEl, input, send, model,
+      ctxPillLabel: ctxPill.querySelector('.wb-ctxpill-lbl'),
+      modelLabel: model.querySelector('.lbl'),
+      _gwChunkHandlers: new Set(), _gwDoneHandlers: new Set(),
+    }
+    // 滚动条规范：原生条已归零，自绘悬浮条由宿主提供（挂在外层，重绘不受影响）
+    try { if (ctx.overlayScroll) ctx.overlayScroll(msgs) } catch (_e) {}
+
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendMessage() }
+    })
+    input.addEventListener('input', () => { autoGrow(); refreshHero() })
+    // 空态建议：点一下填进输入框（Gemini 首页那排 suggestion chip 的语义）
+    for (const b of hero.querySelectorAll('.sug')) {
+      b.onclick = () => {
+        input.value = b.dataset.q || b.textContent
+        input.focus()
+        autoGrow()
+        refreshHero()
+      }
+    }
+    send.onclick = sendMessage
+    ctxPill.onclick = () => { if (wbMenu && wbMenu.classList.contains('open')) closeMenu(); else openBindMenu() }
+    model.onclick = () => { if (wbMenu && wbMenu.classList.contains('open')) closeMenu(); else openModelMenu() }
+
+    renderShare()
+    renderPick()
+    renderModel()
+    renderHistory()
+  }
+
+  // ===== 持久 webview 层（创建一次，永不 reparent / destroy）=====
+  function ensureLayer() {
+    if (layer) return layer
+    layer = document.createElement('div')
+    layer.id = 'wb-layer'
+    // 层级条款（2026-10-21）：网页在面板内 → --z-panel-web(310)，必须低于侧边栏(500)。
+    // 绝不能再随手写 2xx 把网页顶到面板之上。
+    layer.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;z-index:var(--z-panel-web)'
+    document.body.appendChild(layer)
+    return layer
+  }
+
+  function ensureSlot(cfg) {
+    let s = slots.get(cfg.id)
+    if (s) return s
+    const wrap = document.createElement('div')
+    // 隐藏用 visibility 而非 display:none（视口冻结教训，2026-10-15）：display:none 下 attach
+    // 会让 guest 以退化尺寸定型且后续 resize 不再传播；visibility 下元素保有真实布局盒
+    wrap.style.cssText = 'position:fixed;left:-9999px;top:0;width:800px;height:600px;visibility:hidden;overflow:hidden;border-radius:10px;background:#fff;pointer-events:none;z-index:var(--z-panel-web)'
+    const wv = document.createElement('webview')
+    // 显式撑满 wrap：webview 是 replaced element，无显式宽高会塌回 300×150 默认值
+    wv.style.cssText = 'width:100%;height:100%'
+    wv.setAttribute('useragent', UA)
+    wv.setAttribute('allowpopups', '')   // 登录/OAuth 弹窗
+    // 首次加载只能靠 src 属性：新建的 webview 还没 attach / 没 dom-ready，loadURL 会直接抛
+    // 「must be attached to the DOM」（2026-10-22 实测）。它带来的 ERR_ABORTED 拒绝
+    // 由壳层 unhandledrejection 里的白名单兜住，不会弹「插件出现问题」。
+    wv.setAttribute('src', cfg.url)
+    wv.addEventListener('did-fail-load', (e) => {
+      if (e.errorCode === -3) return   // ERR_ABORTED：被后一次导航接管，不是真失败
+      console.warn('[workbench] 引擎室加载失败', cfg.url, e.errorCode, e.errorDescription)
+    })
+    // dom-ready 之前 executeJavaScript 会直接抛——必须自己记账，别拿 wv.isLoading() 当判据
+    wv.addEventListener('dom-ready', () => { if (s) s.ready = true })
+    wrap.appendChild(wv)
+    ensureLayer().appendChild(wrap)
+    s = { wrap, wv, url: cfg.url, ready: false }
+    slots.set(cfg.id, s)
+    return s
+  }
+
+  // 设置页清单变化 → 销毁被删除/改址的引擎室 slot（改址 = 重新加载）
+  function syncSlotsTo(list) {
+    for (const [id, s] of [...slots]) {
+      const cfg = list.find(w => w.id === id)
+      if (!cfg) {
+        try { s.wv.stop() } catch (_e) {}
+        s.wrap.remove()
+        slots.delete(id)
+      } else if (cfg.url && s.url !== cfg.url) {
+        s.url = cfg.url
+        s.ready = false
+        try { const p = s.wv.loadURL(cfg.url); if (p && typeof p.catch === 'function') p.catch(() => {}) } catch (_e) {}
+      }
+    }
+  }
+
+  function renderPanel(body, hostCtx) {
+    ctx = hostCtx
+    // 面板不留内距：留白交给消息流与 composer 自己控制（Gemini 的呼吸感来自内容区，
+    // 不是给整个面板加 padding——那样每一块都贴边，反而更挤）
+    body.style.cssText += ';display:flex;flex-direction:column;gap:0;overflow:hidden;padding:0'
+    ui = { host: document.createElement('div') }
+    ui.host.className = 'wb-host'
+    body.append(ui.host)
+    buildNative(ui.host)
+    // 上次选的模型可能已在设置里被删除 → setEngine 自带回落（第一个）
+    setEngine(ctx.storage.get('engine', null))
+  }
+
+  OpenLoom.register({
+    id: 'workbench',
+    name: 'AI 工作台',
+    description: '原生 AI 对话驾驶舱 · 网页引擎转接（共享登录态）· DeepSeek Harness / API 网关 · 页面摘要上下文 · 划词即问',
+    icon: 'bot',   // 图标一致性（DESIGN.md）：grid/palette/面板/设置全走同一枚系统图标
+    glyph: 'AI',
+    color: 'linear-gradient(135deg, #6e56cf, #0a84ff)',
+    slots: ['grid', 'palette', 'sidebar-panel', 'toolbar'],
+    settingsPage: 'workbench',   // 右键插件 → 直达「设置 · AI 工作台」
+    activate(h) {
+      ctx = h
+      h.on('tab-closed', (id) => onTabClosed(id))
+      // 设置页增删改模型 → 立刻同步：清死 slot、刷模型标签、当前模型被删就回落到第一个
+      h.on('workbench-list-changed', () => {
+        syncSlotsTo(readList())
+        if (!native) return
+        if (!engineById(curEngine)) setEngine(null)
+        else renderModel()
+      })
+      // 网关流式分发（一次性挂接；sendGw 往 native._gw*Handlers 里挂每次请求的处理器）
+      // 两个 onGw* 现在返回取消函数 → 交给资源托管，停用后不再收分片
+      const offChunk = window.shellBridge.onGwChunk((d) => { if (native) native._gwChunkHandlers.forEach(fn => fn(d)) })
+      const offDone = window.shellBridge.onGwDone((i) => { if (native) native._gwDoneHandlers.forEach(fn => fn(i)) })
+      if (typeof offChunk === 'function') h.onDispose(offChunk)
+      if (typeof offDone === 'function') h.onDispose(offDone)
+      h.on('tab-navigated', (tabId) => { if (bindings.includes(tabId)) renderShare() })
+      // 设置页切「共享胶囊」总开关 → 立即显隐（不用重载外壳）
+      h.on('workbench-ctx-changed', () => renderShare())
+      // 划词即问（原「问问 dsh」插件的能力，2026-10-22 并入）：每个网页注一次浮标
+      h.on('webview-dom-ready', (wv) => injectPick(wv))
+      // 插件是在有的标签已就绪之后才激活的（重新启用/冷启动顺序不定）→ 补注一轮
+      for (const wv of (h.getAllWebviews ? h.getAllWebviews() : [])) injectPick(wv)
+    },
+
+    // 停用（契约 v1.1）：这个插件持有真进程（引擎室 webview）和全局监听，必须自己拆。
+    // 顺序 = 先撤 UI 与菜单，再销毁 webview（删 DOM 即销毁 guest），最后清模块级引用。
+    deactivate() {
+      closeMenu()
+      if (wbMenu) { try { wbMenu.remove() } catch (_e) {} wbMenu = null }
+      if (ui && ui.host) { try { ui.host.remove() } catch (_e) {} }
+      ui = null
+      native = null
+      busyEngine = null
+      gwSink = null
+      for (const [, s] of [...slots]) {
+        try { s.wv.stop() } catch (_e) {}
+        try { s.wrap.remove() } catch (_e) {}
+      }
+      slots.clear()
+      if (layer) { try { layer.remove() } catch (_e) {} layer = null }
+      // 浮标注入在 guest 页面里，壳层回收碰不到 → 让每个网页自清一次
+      picked = null
+      for (const wv of (ctx && ctx.getAllWebviews ? ctx.getAllWebviews() : [])) {
+        try { wv.executeJavaScript('window.__olPickCleanup && window.__olPickCleanup()').catch(() => {}) } catch (_e) {}
+      }
+      // 会话/绑定都持久化在 storage 里，不动 —— 重新启用时原样恢复
+    },
+    run(h) { ctx = h; h.mountPanel() },
+    renderPanel,
+    // 面板标题栏动作（2026-10-22）：`+` 键撤掉后，「新对话」搬到这里——头部右侧一枚笔形图标
+    panelActions(box) {
+      const b = document.createElement('button')
+      b.title = '新对话 · 清空当前模型的对话记录'
+      b.innerHTML = ICO.compose
+      b.onclick = () => {
+        if (!native) return
+        if (native.flow.children.length && !window.confirm('清空当前模型的对话记录？')) return
+        clearChat()
+      }
+      box.appendChild(b)
+    },
+  })
+  // 对外 API：宿主 / Ctrl API / 测试可直接操作共享与对话
+  OpenLoom.get('workbench').api = {
+    bind: (tabId) => bindTab(tabId),
+    unbind: (tabId) => unbindTab(tabId),
+    bindings: () => bindings.slice(),
+    digest: ctxBlockForPrompt,
+    engine: (id) => setEngine(id),
+    engineNow: () => curEngine,
+    models: () => engineList(),
+    list: () => readList(),          // 设置页读的就是这一份（补 kind / 补网关的唯一入口）
+    setVisible: (itemId, on) => setVisible(itemId, on),
+    setDefault: (itemId) => setDefault(itemId),
+    send: (text) => { if (native) { native.input.value = text; sendMessage() } },
+    sendAs: (eng, text) => { setEngine(eng); if (native) { native.input.value = text; sendMessage() } },
+    // 划词引用：pick 等价于网页里点了「问问 AI」，quote 用来断言当前引用
+    pick: (info) => applyPick(info),
+    quote: () => (picked ? { ...picked } : null),
+    native: () => native,
+  }
+})()

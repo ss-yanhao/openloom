@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenLoom 设计令牌 · 验收</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html { height: 100%; }
+  body {
+    font-family: var(--ol-font-sans);
+    background: var(--ol-bg);
+    color: var(--ol-text);
+    font-size: var(--ol-text-base);
+    line-height: 1.6;
+    padding: var(--ol-space-7) var(--ol-space-6) 96px;
+    transition: background var(--ol-dur-base) var(--ol-ease-standard),
+                color var(--ol-dur-base) var(--ol-ease-standard);
+  }
+  .wrap { max-width: 820px; margin: 0 auto; }
+
+  header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--ol-space-5); margin-bottom: var(--ol-space-7); }
+  h1 { font-size: var(--ol-text-xl); font-weight: 600; letter-spacing: -0.02em; line-height: 1.2; }
+  .sub { font-size: var(--ol-text-sm); color: var(--ol-text-tertiary); margin-top: var(--ol-space-2); }
+
+  .switches { display: flex; gap: var(--ol-space-3); flex-shrink: 0; }
+  .sw {
+    font-family: inherit; font-size: var(--ol-text-sm); color: var(--ol-text-secondary);
+    background: var(--ol-surface); border: 1px solid var(--ol-line);
+    border-radius: var(--ol-radius-sm); padding: 6px 12px; cursor: pointer;
+    transition: background var(--ol-dur-fast) var(--ol-ease-standard),
+                color var(--ol-dur-fast) var(--ol-ease-standard);
+  }
+  .sw:hover { background: var(--ol-hover); color: var(--ol-text); }
+  .sw[aria-pressed="true"] { background: var(--ol-text); color: var(--ol-bg); border-color: transparent; }
+
+  section { padding-top: var(--ol-space-6); margin-top: var(--ol-space-6); border-top: 1px solid var(--ol-hairline); }
+  section:first-of-type { border-top: none; padding-top: 0; margin-top: 0; }
+  h2 { font-size: var(--ol-text-lg); font-weight: 600; margin-bottom: var(--ol-space-1); }
+  .note { font-size: var(--ol-text-sm); color: var(--ol-text-tertiary); margin-bottom: var(--ol-space-5); max-width: 62ch; }
+  .note code { font-family: var(--ol-font-mono); font-size: 0.95em; background: var(--ol-hairline); padding: 1px 5px; border-radius: var(--ol-radius-xs); }
+
+  .grid { display: grid; gap: var(--ol-space-3); }
+  .g4 { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .g3 { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+  .g6 { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+
+  .chip {
+    border-radius: var(--ol-radius-sm); padding: var(--ol-space-3) var(--ol-space-4);
+    border: 1px solid var(--ol-line); background: var(--ol-surface-raised);
+  }
+  .chip .nm { font-family: var(--ol-font-mono); font-size: var(--ol-text-xs); color: var(--ol-text-secondary); }
+  .chip .vl { font-family: var(--ol-font-mono); font-size: var(--ol-text-xs); color: var(--ol-text-muted); margin-top: 2px; }
+
+  .swatch { height: 56px; border-radius: var(--ol-radius-md); border: 1px solid var(--ol-line); margin-bottom: var(--ol-space-3); }
+
+  .type-row { display: flex; align-items: baseline; gap: var(--ol-space-5); padding: var(--ol-space-2) 0; }
+  .type-row .tag { font-family: var(--ol-font-mono); font-size: var(--ol-text-xs); color: var(--ol-text-muted); width: 96px; flex-shrink: 0; }
+
+  .radius-row { display: flex; align-items: flex-end; gap: var(--ol-space-4); flex-wrap: wrap; }
+  .radius-demo { text-align: center; }
+  .radius-demo .box { width: 64px; height: 64px; background: var(--ol-surface); border: 1px solid var(--ol-line-strong); }
+  .radius-demo .lb { font-family: var(--ol-font-mono); font-size: var(--ol-text-xs); color: var(--ol-text-tertiary); margin-top: var(--ol-space-2); }
+
+  .space-row { display: flex; align-items: center; gap: var(--ol-space-4); padding: 5px 0; }
+  .space-row .bar { height: 14px; background: var(--ol-accent); border-radius: 3px; opacity: .85; }
+  .space-row .lb { font-family: var(--ol-font-mono); font-size: var(--ol-text-xs); color: var(--ol-text-tertiary); }
+
+  .motion-stage { position: relative; height: 92px; background: var(--ol-surface); border-radius: var(--ol-radius-lg); padding: var(--ol-space-4); margin-bottom: var(--ol-space-3); overflow: hidden; }
+  .mover {
+    position: absolute; top: 50%; left: var(--ol-space-4); width: 26px; height: 26px; margin-top: -13px;
+    background: var(--ol-accent); border-radius: 7px;
+    transition: transform var(--ol-dur-slow) var(--ol-ease-standard);
+  }
+  .motion-stage.go .mover { transform: translateX(600px); }
+  .mover:nth-child(2) { transition-timing-function: var(--ol-ease-enter); background: var(--ol-success); }
+  .mover:nth-child(3) { transition-timing-function: var(--ol-ease-exit); background: var(--ol-danger); }
+  .mover:nth-child(1) { transition-timing-function: var(--ol-ease-standard); }
+  .legend { display: flex; gap: var(--ol-space-5); font-size: var(--ol-text-xs); color: var(--ol-text-secondary); }
+  .legend span { display: flex; align-items: center; gap: 6px; }
+  .dot { width: 9px; height: 9px; border-radius: 3px; }
+
+  .demo-row { display: flex; align-items: center; gap: var(--ol-space-4); flex-wrap: wrap; margin-bottom: var(--ol-space-4); }
+  .btn {
+    font-family: inherit; font-size: var(--ol-text-base); font-weight: 500;
+    height: 34px; padding: 0 var(--ol-space-5);
+    border: none; border-radius: var(--ol-radius-sm); cursor: pointer;
+    background: var(--ol-accent); color: #fff;
+    transition: opacity var(--ol-dur-fast) var(--ol-ease-standard), transform var(--ol-dur-instant) var(--ol-ease-standard);
+  }
+  .btn:hover { opacity: .88; }
+  .btn:active { transform: scale(0.97); }
+  .btn.ghost {
+    background: transparent; color: var(--ol-text);
+    border: 1px solid var(--ol-line-strong);
+  }
+  .btn.ghost:hover { background: var(--ol-hover); opacity: 1; }
+  .btn.danger { background: var(--ol-danger); }
+
+  .field {
+    font-family: inherit; font-size: var(--ol-text-base);
+    height: 34px; width: 220px; padding: 0 var(--ol-space-4);
+    border: 1px solid var(--ol-line); border-radius: var(--ol-radius-md);
+    background: var(--ol-surface-sunken); color: var(--ol-text); outline: none;
+    transition: background var(--ol-dur-fast) var(--ol-ease-standard),
+                box-shadow var(--ol-dur-fast) var(--ol-ease-standard);
+  }
+  .field::placeholder { color: var(--ol-text-muted); }
+  .field:focus { background: var(--ol-surface-raised); box-shadow: 0 0 0 3px var(--ol-accent-ring); }
+
+  .list { border: 1px solid var(--ol-line); border-radius: var(--ol-radius-lg); overflow: hidden; }
+  .list-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: var(--ol-space-3) var(--ol-space-4);
+    border-bottom: 1px solid var(--ol-hairline);
+    transition: background var(--ol-dur-fast) var(--ol-ease-standard);
+  }
+  .list-row:last-child { border-bottom: none; }
+  .list-row:hover { background: var(--ol-hover); }
+  .list-row .meta { font-size: var(--ol-text-sm); color: var(--ol-text-tertiary); }
+
+  .badge {
+    display: inline-flex; align-items: center; height: 20px; padding: 0 8px;
+    border-radius: var(--ol-radius-pill); font-size: var(--ol-text-xs); font-weight: 500;
+  }
+  .badge.ok { background: var(--ol-success-soft); color: var(--ol-success); }
+  .badge.warn { background: var(--ol-warn-soft); color: var(--ol-warn); }
+  .badge.err { background: var(--ol-danger-soft); color: var(--ol-danger); }
+
+  .mapping { font-family: var(--ol-font-mono); font-size: var(--ol-text-xs); line-height: 2; color: var(--ol-text-secondary); }
+  .mapping b { color: var(--ol-text); font-weight: 500; }
+  .mapping .old { color: var(--ol-text-muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div>
+      <h1>OpenLoom 设计令牌</h1>
+      <div class="sub">v1 · 2026-10-27 · 值全部取自 index.html 现有实际用值，接入后视觉不变</div>
+    </div>
+    <div class="switches">
+      <button class="sw" id="themeBtn" aria-pressed="false">深色</button>
+      <button class="sw" id="motionBtn" aria-pressed="false">静默</button>
+    </div>
+  </header>
+
+  <section>
+    <h2>表面</h2>
+    <p class="note">四层，从最底到最上。判断新元素用哪一层时只看它「离用户最近吗」：浮起来用 raised，凹进去用 sunken。</p>
+    <div class="grid g4">
+      <div><div class="swatch" style="background:var(--ol-bg)"></div><div class="chip"><div class="nm">--ol-bg</div><div class="vl">页面底</div></div></div>
+      <div><div class="swatch" style="background:var(--ol-surface)"></div><div class="chip"><div class="nm">--ol-surface</div><div class="vl">侧边栏</div></div></div>
+      <div><div class="swatch" style="background:var(--ol-surface-raised)"></div><div class="chip"><div class="nm">--ol-surface-raised</div><div class="vl">浮层 / 卡片</div></div></div>
+      <div><div class="swatch" style="background:var(--ol-surface-sunken)"></div><div class="chip"><div class="nm">--ol-surface-sunken</div><div class="vl">凹陷填充</div></div></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>文字 · 四级</h2>
+    <p class="note">原来有 11 种灰。<code>#1d1d1f</code> 和 <code>#1f1f1f</code> 差两个色阶，肉眼没有区别；<code>#a0a0a6</code> 和 <code>#a8a8ae</code> 同理。收敛到四级之后选哪个变成一道有答案的题。<br><b>muted 只给占位符</b>，不许承载必须读到的信息。</p>
+    <div class="grid">
+      <div class="type-row"><span class="tag">--ol-text</span><span style="color:var(--ol-text);font-size:var(--ol-text-lg);font-weight:600">项目设置</span></div>
+      <div class="type-row"><span class="tag">secondary</span><span style="color:var(--ol-text-secondary)">同步于 3 分钟前 · 次要信息与标签</span></div>
+      <div class="type-row"><span class="tag">tertiary</span><span style="color:var(--ol-text-tertiary);font-size:var(--ol-text-sm)">元信息、图标、禁用态</span></div>
+      <div class="type-row"><span class="tag">muted</span><span style="color:var(--ol-text-muted);font-size:var(--ol-text-sm)">仅占位符与极弱提示</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>线与交互态</h2>
+    <p class="note">原来黑色透明度有 15 档（0.04 / 0.045 / 0.05 / 0.06 / 0.07 / 0.075 / 0.08…），同一个「浅分隔线」被写了四遍。收到五档，每档有唯一用途。<br>全部走透明度而非实色，深色模式下换成白透明度即可，不必再定义一套实色。</p>
+    <div class="list" style="max-width:420px">
+      <div class="list-row"><span>hairline · 列表行</span><span class="meta">0.06</span></div>
+      <div class="list-row"><span>line · 卡片边框</span><span class="meta">0.08</span></div>
+      <div class="list-row"><span>line-strong · 强调边框</span><span class="meta">0.14</span></div>
+      <div class="list-row" style="background:var(--ol-hover)"><span>hover · 悬停</span><span class="meta">0.05</span></div>
+      <div class="list-row" style="background:var(--ol-selected)"><span>selected · 选中</span><span class="meta">0.08</span></div>
+      <div class="list-row" style="background:var(--ol-press)"><span>press · 按下</span><span class="meta">0.12</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>强调色与状态</h2>
+    <p class="note">强调色是「选定」，不是装饰。一屏只应出现一处强调。状态色必须配文字——只靠颜色说话，色觉障碍的人读不到。</p>
+    <div class="grid g4" style="margin-bottom:var(--ol-space-4)">
+      <div><div class="swatch" style="background:var(--ol-accent)"></div><div class="chip"><div class="nm">--ol-accent</div><div class="vl">#0a84ff</div></div></div>
+      <div><div class="swatch" style="background:var(--ol-danger)"></div><div class="chip"><div class="nm">--ol-danger</div><div class="vl">#ff3b30</div></div></div>
+      <div><div class="swatch" style="background:var(--ol-success)"></div><div class="chip"><div class="nm">--ol-success</div><div class="vl">#2d7a4f</div></div></div>
+      <div><div class="swatch" style="background:var(--ol-warn)"></div><div class="chip"><div class="nm">--ol-warn</div><div class="vl">#b26a00</div></div></div>
+    </div>
+    <div class="demo-row">
+      <span class="badge ok">运行中</span>
+      <span class="badge warn">待确认</span>
+      <span class="badge err">已断开</span>
+      <span style="font-size:var(--ol-text-sm);color:var(--ol-text-tertiary)">← 颜色 + 文字，两个信号冗余</span>
+    </div>
+    <div class="demo-row" style="margin-bottom:0">
+      <div style="background:var(--ol-accent);color:var(--ol-text-inverse);border-radius:var(--ol-radius-sm);padding:8px 14px;font-size:var(--ol-text-sm)">--ol-text-inverse · 深色块上的字</div>
+      <div style="background:var(--ol-accent-soft);color:var(--ol-accent);border-radius:var(--ol-radius-sm);padding:8px 14px;font-size:var(--ol-text-sm)">--ol-accent-soft · 选中底</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>阴影与蒙层</h2>
+    <p class="note">三级高度，对应元素离用户多近：贴着页面用 resting，浮起来用 raised，脱离页面（对话框、命令面板）用 floating。不许自造第四级。深色模式必须加深阴影，否则黑底上看不出任何层次。</p>
+    <div class="grid g3">
+      <div style="background:var(--ol-surface-raised);border-radius:var(--ol-radius-lg);padding:var(--ol-space-4);box-shadow:var(--ol-shadow-resting)">
+        <div style="font-family:var(--ol-font-mono);font-size:var(--ol-text-xs);color:var(--ol-text-secondary)">--ol-shadow-resting</div>
+        <div style="font-family:var(--ol-font-mono);font-size:var(--ol-text-xs);color:var(--ol-text-muted);margin-top:2px">卡片静止</div>
+      </div>
+      <div style="background:var(--ol-surface-raised);border-radius:var(--ol-radius-lg);padding:var(--ol-space-4);box-shadow:var(--ol-shadow-raised)">
+        <div style="font-family:var(--ol-font-mono);font-size:var(--ol-text-xs);color:var(--ol-text-secondary)">--ol-shadow-raised</div>
+        <div style="font-family:var(--ol-font-mono);font-size:var(--ol-text-xs);color:var(--ol-text-muted);margin-top:2px">浮层 / 菜单</div>
+      </div>
+      <div style="background:var(--ol-surface-raised);border-radius:var(--ol-radius-lg);padding:var(--ol-space-4);box-shadow:var(--ol-shadow-floating)">
+        <div style="font-family:var(--ol-font-mono);font-size:var(--ol-text-xs);color:var(--ol-text-secondary)">--ol-shadow-floating</div>
+        <div style="font-family:var(--ol-font-mono);font-size:var(--ol-text-xs);color:var(--ol-text-muted);margin-top:2px">对话框 / 命令面板</div>
+      </div>
+    </div>
+    <div style="margin-top:var(--ol-space-4);position:relative;height:76px;border-radius:var(--ol-radius-lg);overflow:hidden;border:1px solid var(--ol-line)">
+      <div style="position:absolute;inset:0;background:var(--ol-surface)"></div>
+      <div style="position:absolute;inset:0;background:var(--ol-scrim)"></div>
+      <div style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:var(--ol-surface-raised);color:var(--ol-text);border-radius:var(--ol-radius-md);padding:8px 16px;font-size:var(--ol-text-sm);box-shadow:var(--ol-shadow-floating)">--ol-scrim · 蒙层之下不该再被读</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>圆角 · 六级</h2>
+    <p class="note">原来有 15 种：2、3、4、5、6、7、8、9、10、12、13、14、20…。7 和 8、12 和 13 之间的差异不构成设计意图，只是手感漂移。收敛后每个值有明确归属。</p>
+    <div class="radius-row">
+      <div class="radius-demo"><div class="box" style="border-radius:var(--ol-radius-xs)"></div><div class="lb">xs · 6</div></div>
+      <div class="radius-demo"><div class="box" style="border-radius:var(--ol-radius-sm)"></div><div class="lb">sm · 8</div></div>
+      <div class="radius-demo"><div class="box" style="border-radius:var(--ol-radius-md)"></div><div class="lb">md · 10</div></div>
+      <div class="radius-demo"><div class="box" style="border-radius:var(--ol-radius-lg)"></div><div class="lb">lg · 12</div></div>
+      <div class="radius-demo"><div class="box" style="border-radius:var(--ol-radius-xl)"></div><div class="lb">xl · 14</div></div>
+      <div class="radius-demo"><div class="box" style="border-radius:var(--ol-radius-pill)"></div><div class="lb">pill</div></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>间距 · 七步</h2>
+    <p class="note">4px 基准。不许出现 5 / 7 / 9 —— 这三个值在 1x 屏上是 5.5px 半像素，会产生模糊边。</p>
+    <div style="max-width:520px">
+      <div class="space-row"><div class="bar" style="width:4px"></div><span class="lb">space-1 · 4</span></div>
+      <div class="space-row"><div class="bar" style="width:6px"></div><span class="lb">space-2 · 6</span></div>
+      <div class="space-row"><div class="bar" style="width:8px"></div><span class="lb">space-3 · 8</span></div>
+      <div class="space-row"><div class="bar" style="width:12px"></div><span class="lb">space-4 · 12</span></div>
+      <div class="space-row"><div class="bar" style="width:16px"></div><span class="lb">space-5 · 16</span></div>
+      <div class="space-row"><div class="bar" style="width:24px"></div><span class="lb">space-6 · 24</span></div>
+      <div class="space-row"><div class="bar" style="width:32px"></div><span class="lb">space-7 · 32</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>字号 · 六级</h2>
+    <p class="note">原来有 10 级，最低到 8px —— 中文在这个尺寸下笔画糊成一团。低于 11px 不再允许。正文走 13（壳层现状），需要更强时才上 14。</p>
+    <div class="grid">
+      <div class="type-row"><span class="tag">xs · 11</span><span style="font-size:var(--ol-text-xs);color:var(--ol-text-secondary)">徽章、极简标注</span></div>
+      <div class="type-row"><span class="tag">sm · 12</span><span style="font-size:var(--ol-text-sm);color:var(--ol-text-secondary)">次要说明、元信息</span></div>
+      <div class="type-row"><span class="tag">base · 13</span><span style="font-size:var(--ol-text-base)">界面默认正文，壳层当前基准</span></div>
+      <div class="type-row"><span class="tag">md · 14</span><span style="font-size:var(--ol-text-md)">稍强调的正文</span></div>
+      <div class="type-row"><span class="tag">lg · 16</span><span style="font-size:var(--ol-text-lg);font-weight:600">区块标题</span></div>
+      <div class="type-row"><span class="tag">xl · 24</span><span style="font-size:var(--ol-text-xl);font-weight:600">页面标题</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>动效</h2>
+    <p class="note">时长收到五档（原来 12 种，0.18 和 0.2 之间没有决策差异）。缓动收到三条 —— 其中 <code>ease-standard</code> 就是你现有代码里用了 9 次的那条 <code>cubic-bezier(0.32,0.72,0,1)</code>：crisp、收得住、不 overshoot。点下面的按钮看三者差别。</p>
+    <div class="motion-stage" id="stage">
+      <div class="mover"></div>
+      <div class="mover" style="top:38%"></div>
+      <div class="mover" style="top:62%"></div>
+    </div>
+    <div class="demo-row">
+      <button class="btn" id="playBtn">播放</button>
+      <div class="legend">
+        <span><i class="dot" style="background:var(--ol-accent)"></i>standard · 主用</span>
+        <span><i class="dot" style="background:var(--ol-success)"></i>enter · 入场</span>
+        <span><i class="dot" style="background:var(--ol-danger)"></i>exit · 出场（更快离开）</span>
+      </div>
+    </div>
+    <p class="note" style="margin:0">时长阶梯：instant 90 · fast 140 · base 200 · slow 320 · slower 500（ms）</p>
+  </section>
+
+  <section>
+    <h2>组合起来长什么样</h2>
+    <p class="note">下面这些控件全部只引用令牌，没有一个字面量。你可以点「深色」看它们是否整体跟随 —— 这就是令牌唯一真正值钱的地方。</p>
+    <div class="demo-row">
+      <button class="btn">保存更改</button>
+      <button class="btn ghost">取消</button>
+      <button class="btn danger">断开连接</button>
+    </div>
+    <div class="demo-row">
+      <input class="field" placeholder="搜索组件…">
+      <span style="font-size:var(--ol-text-sm);color:var(--ol-text-muted)">聚焦看 3px 环</span>
+    </div>
+    <div class="list">
+      <div class="list-row"><span>网页自动化</span><span class="meta">已启用</span></div>
+      <div class="list-row"><span>剪贴板写入</span><span class="meta">需要授权</span></div>
+      <div class="list-row"><span>后台运行</span><span class="meta">已禁用</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>收编映射</h2>
+    <p class="note">接入时按这张表替换。左列是现在的字面量，右列换成令牌。</p>
+    <div class="mapping">
+      <div><b>--ol-text</b> ← <span class="old">#1d1d1f · #1f1f1f</span></div>
+      <div><b>--ol-text-secondary</b> ← <span class="old">#6e6e73 · #58585e · #5f6368 · #3a3a3c</span></div>
+      <div><b>--ol-text-tertiary</b> ← <span class="old">#86868b · #8e8e93</span></div>
+      <div><b>--ol-text-muted</b> ← <span class="old">#a0a0a6 · #a8a8ae</span></div>
+      <div style="margin-top:10px"><b>--ol-hairline</b> ← <span class="old">rgba(0,0,0,.04) .045 .05 .06 .07 .075</span></div>
+      <div><b>--ol-line</b> ← <span class="old">rgba(0,0,0,.08)</span></div>
+      <div><b>--ol-line-strong</b> ← <span class="old">rgba(0,0,0,.14) .16</span></div>
+      <div><b>--ol-press</b> ← <span class="old">rgba(0,0,0,.12)</span></div>
+      <div><b>--ol-scrim</b> ← <span class="old">rgba(0,0,0,.22) .24 .28 .35</span></div>
+      <div style="margin-top:10px"><b>--ol-radius-*</b> ← <span class="old">2 3 4 5 6 7 8 9 10 12 13 14 20 → 6 8 10 12 14 pill</span></div>
+    </div>
+  </section>
+
+</div>
+
+<script>
+  const html = document.documentElement;
+
+  document.getElementById('themeBtn').addEventListener('click', (e) => {
+    const dark = html.getAttribute('data-theme') !== 'dark';
+    dark ? html.setAttribute('data-theme', 'dark') : html.removeAttribute('data-theme');
+    e.currentTarget.setAttribute('aria-pressed', String(dark));
+    e.currentTarget.textContent = dark ? '浅色' : '深色';
+  });
+
+  document.getElementById('motionBtn').addEventListener('click', (e) => {
+    const off = html.getAttribute('data-motion') !== 'off';
+    off ? html.setAttribute('data-motion', 'off') : html.removeAttribute('data-motion');
+    e.currentTarget.setAttribute('aria-pressed', String(off));
+  });
+
+  const stage = document.getElementById('stage');
+  document.getElementById('playBtn').addEventListener('click', () => {
+    stage.classList.remove('go');
+    void stage.offsetWidth;
+    requestAnimationFrame(() => stage.classList.add('go'));
+  });
+</script>
+</body>
+</html>

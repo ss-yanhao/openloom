@@ -1,0 +1,70 @@
+/* OpenLoom 插件共享设计 token（2026-10-20 v3 UI 统一）
+   源：vendor/lateron/theme-vars.css——两个插件面板（AI 工作台 / DeepSeek Harness）
+   只允许引用这里的变量，不再硬编码颜色。深色模式 = [data-theme="dark"] 覆盖，
+   壳层将来切主题时两面板零改动跟随。
+   注意：刻意不放 :root { font-family } —— 那会泄漏到整个壳层，字体仍由壳层自管。 */
+:root {
+  --lk-ink: #171614;
+  --lk-muted: #8a857c;
+  --lk-paper: #f4f2ec;
+  --lk-card: #ffffff;
+  --lk-line: #e8e5dd;
+  --lk-accent: #ff5c35;
+  --lk-accent-soft: #fff1ec;
+  --lk-danger: #d94841;
+  --lk-done: #2d7a4f;
+  --lk-info: #378add;
+  --lk-warn: #ba7517;
+  --lk-glass: rgba(255,255,255,.72);
+  --lk-glass-soft: rgba(255,255,255,.6);
+  --lk-field: #ffffff;
+  --lk-field-soft: #f5f3ee;
+  --lk-field-text: #4f4c46;
+  --lk-btn-soft: #f1f0eb;
+  --lk-btn-soft-hover: #e7e5df;
+  --lk-chip: rgba(255,255,255,.6);
+  --lk-chip-text: #7b776e;
+  --lk-subtle: #aaa69d;
+  --lk-hairline: rgba(23,22,20,.07);
+  --lk-card-line: rgba(23,22,20,.08);
+  --lk-code-bg: #2b2a27;
+  --lk-code-text: #f3f1ec;
+  --lk-code-inline-bg: #eceae3;
+  --lk-active-bg: #171614;
+  --lk-active-text: #ffffff;
+  --lk-shadow-sm: 0 1px 2px rgba(20,18,14,.04), 0 6px 16px -10px rgba(20,18,14,.12);
+}
+[data-theme="dark"] {
+  --lk-ink: #f3f1ec;
+  --lk-muted: #9a958c;
+  --lk-paper: #151413;
+  --lk-card: #211f1d;
+  --lk-line: #353230;
+  --lk-accent: #ff6a45;
+  --lk-accent-soft: #3a241d;
+  --lk-glass: rgba(255,255,255,.07);
+  --lk-glass-soft: rgba(255,255,255,.05);
+  --lk-field: #2a2725;
+  --lk-field-soft: #2a2725;
+  --lk-field-text: #d8d3ca;
+  --lk-btn-soft: #2f2c29;
+  --lk-btn-soft-hover: #38342f;
+  --lk-chip: rgba(255,255,255,.07);
+  --lk-chip-text: #b8b3aa;
+  --lk-subtle: #857f76;
+  --lk-hairline: rgba(255,255,255,.08);
+  --lk-card-line: rgba(255,255,255,.1);
+  --lk-code-bg: #100f0e;
+  --lk-code-text: #f3f1ec;
+  --lk-code-inline-bg: #322f2c;
+  --lk-active-bg: rgba(255,255,255,.16);
+  --lk-active-text: #ffffff;
+  /* 状态色：浅色那组是「在白纸上够深」，直接搬进深色会压成一片灰。
+     深色下统一提亮 + 降饱和，规则与 --ol-danger/success/warn 一致。 */
+  --lk-danger: #ff6f68;
+  --lk-done: #3ec98a;
+  --lk-info: #6ab0f5;
+  --lk-warn: #e0a83c;
+  /* 阴影：深色下浅阴影等于不存在，改用更重的黑影 */
+  --lk-shadow-sm: 0 1px 2px rgba(0,0,0,.3), 0 6px 16px -10px rgba(0,0,0,.5);
+}
