@@ -262,7 +262,13 @@
      外层文档的选择器优先级高于 :host，所以这里能压住它。
      超过 5 个仍然自动换行 —— 否则「展开」对拓展这一段就没意义了。 */
   .ext-skel { width: var(--sb-icon); height: var(--sb-icon); border-radius: var(--ol-radius-sm); background: var(--ol-hairline); }
-  browser-action-list { display: grid; grid-template-columns: repeat(5, var(--sb-icon)); gap: var(--sb-gap); width: 100%; }
+  /* grid-column 1/-1：它是 #ext-row 里的一个 grid item，不声明跨越就只占第 1 列（32px），
+     而自身 5 列内容要 192px —— 图标靠 overflow 溢出到外面才「看起来对」，一旦哪层加了
+     overflow:hidden 就会整排被裁掉。让它横跨整行，盒子宽度才和内容一致。 */
+  browser-action-list {
+    display: grid; grid-template-columns: repeat(5, var(--sb-icon)); gap: var(--sb-gap);
+    grid-column: 1 / -1; width: 100%;
+  }
   browser-action-list::part(action) {
     width: var(--sb-icon); height: var(--sb-icon); border-radius: var(--ol-radius-sm); cursor: pointer;
     background-size: 76%;   /* 24px 视觉：比下面 28px 的插件低一档，不加分隔线也分得清两组 */
