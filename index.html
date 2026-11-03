@@ -255,10 +255,14 @@
   .plugin.empty:hover { transform: none; opacity: 1; }
 
   /* 扩展图标条：真实加载的 Chrome 扩展（browser-action-list Web Component）。
-     允许换行 —— 否则「展开」对拓展这一段毫无意义（永远只有一行，箭头点了没变化）。 */
-  #ext-row { display: flex; flex-wrap: wrap; gap: var(--sb-gap); }
+     #ext-row 不单写布局 —— 它带 .sb-grid，跟着上面那条 5 列网格走。
+     （这里曾有一条 display:flex 把它覆盖回流式，5 个扩展就排成 4+1 两行。）
+     组件自身也必须显式成 grid：它的 shadow 里 :host 是 display:flex + gap:5px，
+     沿用组件默认的话间距和列宽都不跟我们对齐，同样会塌成两行；
+     外层文档的选择器优先级高于 :host，所以这里能压住它。
+     超过 5 个仍然自动换行 —— 否则「展开」对拓展这一段就没意义了。 */
   .ext-skel { width: var(--sb-icon); height: var(--sb-icon); border-radius: var(--ol-radius-sm); background: var(--ol-hairline); }
-  browser-action-list { display: flex; flex-wrap: wrap; gap: var(--sb-gap); width: 100%; }
+  browser-action-list { display: grid; grid-template-columns: repeat(5, var(--sb-icon)); gap: var(--sb-gap); width: 100%; }
   browser-action-list::part(action) {
     width: var(--sb-icon); height: var(--sb-icon); border-radius: var(--ol-radius-sm); cursor: pointer;
     background-size: 76%;   /* 24px 视觉：比下面 28px 的插件低一档，不加分隔线也分得清两组 */
