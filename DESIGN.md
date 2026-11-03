@@ -2701,15 +2701,94 @@ onContextMenu(event) {
 
 | 段 | 标题 | 动作 | 末尾管理入口 |
 |---|---|---|---|
-| 扩展 | `umChip(puzzle)` + `meta:'扩展'` | puzzle / sliders / pin | 管理扩展…（settings） |
+| 扩展 | `umChip(puzzle)` + `meta:'扩展'` | puzzle / sliders / pin / settings | 自定义扩展栏…（grid） |
 | 插件 | `umChip(p)` + `meta:'插件'` | sliders / pin | 自定义插件栏…（grid） |
-| 书签 | 站点图标 + `meta:域名` | external / copy / pin / sliders / folder / trash | 书签管理页…（bookmark） |
+| 书签 | 站点图标 + `meta:域名` | external / copy / pin / sliders / folder / trash | 书签管理页…（bookmark）+ 自定义书签栏…（bookmark） |
 
-两段的**空槽位右键也统一成单项菜单**（原插件栏是直接弹定制面板）：
-扩展 →「管理扩展…」，插件 →「自定义插件栏…」。
+**三个段落的空处与标题行右键也统一**（2026-11-03 补齐。此前扩展空白只有「管理扩展…」、
+书签空白**完全没有菜单**、三段标题行也都没人接）：
+
+| 右键位置 | 菜单 |
+|---|---|
+| 扩展段空白处 | 自定义扩展栏… |
+| 插件段空白处 | 自定义插件栏… |
+| 书签段空白处 | 自定义书签栏… |
+| 三个段标题行 | 各自对应的「自定义 X 栏…」 |
+
+标题行的 `onclick` 被折叠占用，所以 `contextmenu` 必须单独接（`SB_CUST` 常量统一三段的
+文案 / 图标 / 打开函数，不要在三个地方各写一遍）。
+
+书签段的空白处菜单绑在 `#sb-pins` **容器**上而不是子节点：`refreshPins()` 会反复
+`innerHTML` 重建子节点，绑子节点等于每次刷新都得重绑。
 
 `.t-name` 必须带 `min-width:0`：flex 项默认按 min-content 撑开，`nowrap` 文字的
 min-content 就是整行宽度，缺了它长扩展名会把整个菜单顶宽。
+
+## 一·五、自定义面板有四张，共用一套开关（2026-11-03）
+
+`#toolbar-cust` / `#plugbar-cust` / `#extbar-cust` / `#pinsbar-cust` 外观同源
+（共用一组 CSS 选择器），开关也收口到一套：
+
+```js
+CUST_PANEL_IDS = ['toolbar-cust', 'plugbar-cust', 'extbar-cust', 'pinsbar-cust']
+custPanelOpen(id) / custAnyOpen() / openCustPanel(id) / closeCustPanel(id)
+```
+
+`openCustPanel` 负责三件事：关掉其他三张（互斥）、`render` 自己、开挡板。
+**挡板收起必须一次摘掉全部四张再 `closePanelScrim()`** —— 逐张调 close 的话，
+最后一张的 close 里「另一张没开才收挡板」的判断仍为真，挡板会留在屏上。
+
+排序一律用 ↑/↓ 按钮（`.tc-mv`），不做拖拽：拖拽要处理落点命中、滚动跟随、
+与 `panelScrim` 的 mousedown 抢事件，收益不抵复杂度。
+
+### 扩展排序（`miniarc.ext.order`）
+
+`browser-action-list` 是第三方组件，shadow DOM 里的按钮顺序 = 扩展加载顺序，
+组件本身不提供排序。壳层不改 DOM，只在每次 `applyExtHidden()` 时落 CSS `order`：
+
+```js
+b.style.order = String(idx < 0 ? 9000 : idx)   // 未列入的排最后，保持组件原序
+```
+
+用大偏移 `9000` 而不是删节点/重排：组件随时可能重绘，删它依赖的节点会出问题。
+实测下移后 x 从 16 变 56（真换了位置），复位后回到 16。
+
+### 「新图标默认追加到末尾」怎么判（`miniarc.pluginbar.known`）
+
+「活跃清单 − 已钉选」是最容易想到的写法，**但它是错的**：用户手动移除的插件也在这个
+差集里，一刷新就被加回来了。所以要多一份 `known` 基线，记「曾经被考虑过的 id」：
+
+```js
+fresh = live − known      // 只有真正新出现的才算新，追加到队尾
+```
+
+`known` 为空（首次跑这段新逻辑）时**以当前活跃清单为基线，一个都不补** ——
+老用户可能早就移除过，一上来就补齐等于撤销他所有的移除动作。
+移除操作不动 `known`，所以移除状态稳得住。
+
+实测三条：① 基线建立后 `bar` 不变 ② 手动移除到只剩 `lateron`，再调 `pluginBarIds()`
+仍只有 `lateron`（没被补回）③ 把 `known` 改少一个模拟新装，那个 id 追加到队尾。
+
+扩展侧对应的基线在 `extOrderSync(ids)`：新装扩展补队尾，不认识的排 9000。
+
+## 一·六、折叠：能不能折由数量决定
+
+判据是「超过一行」而不是「用户想不想」，≤5 个（一行装得下）就**不画箭头** ——
+画了却点不出任何变化的按钮比没有更糟。三段共用 `sbSync(k)`：
+
+```js
+g.classList.toggle('can-expand', n > sbPerRow())          // sbPerRow() 实测 = 5
+g.classList.toggle('collapsed', n > sbPerRow() && !sbOpen[k])
+```
+
+`sbPerRow()` 直接读 `--sb-w` / `--sb-gutter` / `--sb-icon` / `--sb-gap` 算，
+不在 JS 里写死 5（改列数时只改 CSS 一处）。计数来源各不相同：
+`sbCount('ext', visible)`（`applyExtHidden` 末尾）、`sbCount('plugins', list.length)`、
+`sbCount('pins', slot.querySelectorAll('.sb-pin').length)`（MutationObserver）。
+
+坑：三段真实数量都在 5 以下时箭头**永远不会出现**，容易被误判成「折叠功能坏了」。
+验证时得先把计数临时调大（`grid.dataset.count = '6'; sbSync('plugins')`），
+实测 6 个 → `canExpand:true`、`chev:flex`，点标题行 → `collapsed:true`、`gridH:32px`。
 
 ## 二、菜单「点别处关闭」：需要一块挡板
 
@@ -2854,6 +2933,40 @@ guest 按键 → guestComb(input) → 白名单 GUEST_SHORTCUTS → send('ol-sho
 不是 ±0.1 —— 0.1 步进会得到 90/110/120 这种没人要的百分比。
 
 `⌘1…⌘9` 不进快捷键表：9 条几乎没人改，列在设置里只是噪音。
+
+### 分栏下缩放只作用于聚焦的那一栏（2026-11-03 修好）
+
+`zoomBy` / `zoomReset` 都经 `findWv()` → `activeWvOf(t)`，而后者是：
+
+```js
+return (t.pane2 && t.focus === 2) ? t.pane2.wv : t.wv
+```
+
+所以缩放目标**完全取决于 `t.focus`**。问题在于 `t.focus` 原来是单向的：
+`bindViewEvents(wv)` 里那个 `focus` 监听只处理「第二栏获得焦点 → `focus = 2`」，
+**左栏获得焦点时没有任何代码把它改回 1**。于是点回左栏再按 `⌘-`，缩的仍是右栏。
+
+修法：把这段判断抽成 `syncFocusUI(t, n)`，两侧都走它：
+
+```js
+wv.addEventListener('focus', () => {
+  if (palOpen) closePalette()
+  const r = roleOf(wv)
+  if (!r) return
+  if (r.isPane) { if (r.tab.pane2 === r.rec) syncFocusUI(r.tab, 2) }
+  else { syncFocusUI(r.tab, 1) }
+})
+```
+
+`syncFocusUI` 里只更新 `t.focus` + 地址栏 + `renderTabs()` + `updateReloadBtn()`，
+**刻意不调 `notifyActiveTab` 也不调 `activate()`** —— 前者会触发上报回环，
+后者会在 `focus` 事件里重入 `activate`。
+
+实测（真实受信按键 `shellBridge.sendWCInput`）：focus=2 点左栏 → `focus` 变 1、
+`⌘-` 缩 z1 不缩 z2；反向同理；`⌘0` 只复位聚焦栏；无分栏时行为不变。
+
+未做：键盘 Tab 切栏（裸 Tab 被命令面板的双击手势占用，会抢键）；
+点「当前标签父行」不复位 `focus=1`（`activate` 的 `changed=false` 直接返回）。
 
 ## 六、权限拦截
 

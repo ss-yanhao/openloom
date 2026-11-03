@@ -1503,28 +1503,29 @@
   /* 层级（2026-10-22）：这两张面板锚在 left:10 / width:300，横跨侧边栏 224px 的宽度，
      所以必须引用 --z-menu（> --z-sidebar）而不是 --z-float；否则会被侧边栏整块盖住，
      只露出右侧 86px 的一条边（右键插件栏看不到「自定义插件栏」内容就是这个原因）。 */
-  #toolbar-cust, #plugbar-cust {
+  #toolbar-cust, #plugbar-cust, #extbar-cust, #pinsbar-cust {
     position: fixed; top: 84px; left: 10px; width: 300px; z-index: var(--z-menu);
     background: var(--ol-surface-raised); border-radius: 12px; padding: 12px;
     box-shadow: 0 10px 40px rgba(0,0,0,0.22), 0 0 0 1px rgba(0,0,0,0.06);
     display: none;
   }
-  #toolbar-cust.open, #plugbar-cust.open { display: block; }
+  #toolbar-cust.open, #plugbar-cust.open, #extbar-cust.open, #pinsbar-cust.open { display: block; }
   /* 定制面板的挡板：沿用 .um-scrim 的思路 —— <webview> 是独立进程，点它不会在壳层产生
      mousedown，document 监听永远收不到，所以面板只能靠一层透明挡板接住「点别处」。
      层级必须在面板(700)之下、侧边栏(500)与 webview 之上，699 正好卡这一档；
      单独一张而不是复用 .um-scrim：右键菜单和定制面板生命周期独立，共用一个 div 会互相踩。 */
   .panel-scrim { position: fixed; inset: 0; z-index: calc(var(--z-menu) - 1); display: none; }
   .panel-scrim.open { display: block; }
-  #toolbar-cust h4, #plugbar-cust h4 {
+  #toolbar-cust h4, #plugbar-cust h4, #extbar-cust h4, #pinsbar-cust h4 {
     display: flex; align-items: center; margin: 0 0 8px;
     font-size: 13px; font-weight: 600;
   }
-  #toolbar-cust .tc-close, #plugbar-cust .tc-close {
+  #toolbar-cust .tc-close, #plugbar-cust .tc-close, #extbar-cust .tc-close, #pinsbar-cust .tc-close {
     margin-left: auto; border: none; background: none; cursor: pointer;
     color: var(--ol-text-tertiary); padding: 2px 6px; border-radius: 6px; display: flex;
   }
-  #toolbar-cust .tc-close:hover, #plugbar-cust .tc-close:hover { background: var(--ol-hairline); }
+  #toolbar-cust .tc-close:hover, #plugbar-cust .tc-close:hover,
+  #extbar-cust .tc-close:hover, #pinsbar-cust .tc-close:hover { background: var(--ol-hairline); }
   .tc-group { font-size: 11px; font-weight: 500; color: var(--ol-text-muted); margin: 8px 2px 4px; }
   .tc-list { display: flex; flex-direction: column; gap: 3px; min-height: 30px; border-radius: 8px; }
   .tc-list.dropping { outline: 2px dashed rgba(0,113,227,0.5); outline-offset: 2px; }
@@ -1548,6 +1549,19 @@
   /* 钉满 8 个：可添加区的 ＋ 变成不可点，而不是点了没反应 */
   .tc-item .tc-add[disabled] { opacity: .35; cursor: not-allowed; }
   .tc-item .tc-add[disabled]:hover { background: none; color: var(--ol-text-tertiary); }
+  /* 上移 / 下移（2026-11-03）：扩展栏与书签栏自定义面板不做拖拽，改用显式箭头按钮排序。
+     按钮固定在右侧、始终占位，disabled 时只是变淡，避免行宽随可用操作数跳动。 */
+  .tc-item .tc-mv {
+    border: none; background: none; cursor: pointer; padding: 1px 3px; border-radius: 4px;
+    color: var(--ol-text-muted); display: flex; flex-shrink: 0;
+  }
+  .tc-item .tc-mv:hover:not([disabled]) { background: var(--ol-line); color: var(--ol-text); }
+  .tc-item .tc-mv[disabled] { opacity: .25; cursor: default; }
+  /* 自定义面板里的条目名（扩展名可能很长）：自己吃掉剩余宽度并截断，
+     否则长名字会把右侧的 ↑ ↓ ✕ 顶出面板 */
+  .tc-item .tc-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tc-item.static { cursor: default; }
+  .tc-empty { font-size: 11px; color: var(--ol-text-muted); padding: 6px 8px; }
   .tc-group .tc-quota { color: var(--ol-text-muted); }
   .tc-foot { display: flex; margin-top: 10px; }
   .tc-foot button {
@@ -1966,6 +1980,26 @@
     </div>
   </div>
 
+  <!-- 扩展栏定制（2026-11-03）：右键扩展栏空白处 / 扩展图标 / 段标题打开。
+       交互刻意不做拖拽（拖拽在 shadow DOM 里排行不稳），改用显式上移/下移按钮。 -->
+  <div id="extbar-cust">
+    <h4>自定义扩展栏<button class="tc-close"></button></h4>
+    <div class="tc-group">已显示 · 用 ↑↓ 排序，点 ✕ 移到「已隐藏」</div>
+    <div class="tc-list" id="ec-pinned"></div>
+    <div class="tc-group">已隐藏 · 点 ＋ 显示到扩展栏</div>
+    <div class="tc-list" id="ec-avail"></div>
+    <div class="tc-foot"><button class="tc-reset">恢复默认</button></div>
+  </div>
+
+  <!-- 书签栏定制（2026-11-03）：只做「从侧边栏移除 / 恢复默认」，
+       顺序由书签插件自身的 order 字段决定，壳层不碰它的存储。 -->
+  <div id="pinsbar-cust">
+    <h4>自定义书签栏<button class="tc-close"></button></h4>
+    <div class="tc-group">显示在书签栏 · 点 ✕ 从侧边栏移除</div>
+    <div class="tc-list" id="bc-pinned"></div>
+    <div class="tc-foot"><button class="tc-reset">恢复默认</button></div>
+  </div>
+
   <!-- 恢复界面：插件出错 → 回滚 / 安全模式 -->
   <div id="recovery">
     <div class="card">
@@ -2059,14 +2093,48 @@
     return (window.OpenLoom ? OpenLoom.activeList() : [])
       .filter(p => p.slots.includes('grid')).map(p => p.id)
   }
+  // 新插件默认追加到队尾（2026-11-03）。此前 pluginBarIds() 一旦有了存储值就再也不看
+  // 当前活跃清单 —— 新装的 grid 插件永远进不了栏，用户只能靠「自定义插件栏」自己加。
+  // 为什么要 known 清单而不是「活跃 - 已钉选」：后者会把用户**手动移除**的插件也重新加回来。
+  // known 记录「曾经被考虑过的」，移除操作不动它，所以移除状态稳得住，只有真正新出现的才补。
+  const PLUGINBAR_KNOWN_KEY = 'miniarc.pluginbar.known'
+  function getPluginBarKnown() {
+    try {
+      const v = JSON.parse(localStorage.getItem(PLUGINBAR_KNOWN_KEY) || '[]')
+      return Array.isArray(v) ? v : []
+    } catch (_e) { return [] }
+  }
+  function setPluginBarKnown(list) {
+    try { localStorage.setItem(PLUGINBAR_KNOWN_KEY, JSON.stringify(list)) } catch (_e) {}
+  }
   function pluginBarIds() {
+    const live = (window.OpenLoom ? OpenLoom.activeList() : [])
+      .filter(p => p && p.slots && p.slots.includes('grid'))
+      .map(p => p.id)
     let bar = getPluginBar()
     if (!bar) {
       // 迁移：老用户只有隐藏清单 → 初始钉选 = 默认全序 - 已隐藏
       bar = defaultPluginBar().filter(id => !getHiddenPlugins().includes(id))
       setPluginBar(bar)
+      setPluginBarKnown(live.slice())
+      return bar
     }
-    return bar
+    // 首次跑到新逻辑（known 还没建立）：以**当前活跃清单**为基线，一个都不补。
+    // 这一步很关键 —— 老用户可能早就手动移除过插件，一上来就按「活跃 - 已钉选」补齐
+    // 会把那些移除全部撤销。基线立好之后，只有**此后新出现**的 id 才算 fresh。
+    const known = getPluginBarKnown()
+    if (!known.length) {
+      setPluginBarKnown(live.slice())
+      return bar
+    }
+    const fresh = live.filter(id => !known.includes(id))
+    // known 跟着活跃清单走：新插件进来、卸载的插件出去，避免无限膨胀
+    if (live.length !== known.length || live.some(id => !known.includes(id))) setPluginBarKnown(live.slice())
+    if (!fresh.length) return bar
+    const next = bar.concat(fresh.filter(id => !bar.includes(id)))
+    if (next.length === bar.length) return bar
+    setPluginBar(next)
+    return next
   }
 
   // ===== 插件契约 v1：grid 槽位渲染（钉选顺序清单驱动，数量不限自动换行，最少补足 8 槽）=====
@@ -2127,6 +2195,21 @@
       sbSaveOpen()
       sbSync(k)
     }
+    // 段标题右键 = 「自定义这一栏」的唯一入口（2026-11-03）。
+    // 标题是 button、onclick 已被折叠占用，所以右键必须单独接 —— 三个段共用这一段代码，
+    // 文案/图标在 SB_CUST 里各写一份，避免三处 phrasing 慢慢走形。
+    head.addEventListener('contextmenu', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      const c = SB_CUST[k]
+      if (c) openUMenu([{ icon: c.icon, label: c.label, onclick: c.open }], e.clientX, e.clientY)
+    })
+  }
+  // 三段的「自定义」入口定义：标题行右键、空白处右键、条目菜单末尾都引用这一份
+  const SB_CUST = {
+    ext: { icon: 'puzzle', label: '自定义扩展栏…', open: () => openExtbarCust() },
+    plugins: { icon: 'grid', label: '自定义插件栏…', open: () => openPlugbarCust() },
+    pins: { icon: 'bookmark', label: '自定义书签栏…', open: () => openPinsbarCust() },
   }
   // 书签段的内容归插件（refreshPins 直接改 slot.innerHTML），壳层不介入，只盯数量
   ;(() => {
@@ -2195,15 +2278,52 @@
     extHideSave()
     applyExtHidden()
   }
+  // —— 扩展栏顺序（2026-11-03 新增）——
+  // 之前只有「显示 / 隐藏」二元状态，图标顺序完全由 e-c-e 的 state.actions 决定，
+  // 用户没法把常用的拉到前面。这里存一份 id 顺序，应用到 shadow DOM 按钮的 CSS order 上
+  // （.action 是 flex item，style.order 生效；未列入 order 的排在最后并保持组件原序）。
+  const EXT_ORDER_KEY = 'miniarc.ext.order'
+  let extOrder = []
+  try { extOrder = JSON.parse(localStorage.getItem(EXT_ORDER_KEY) || '[]') } catch (_e) { extOrder = [] }
+  if (!Array.isArray(extOrder)) extOrder = []
+  const extOrderSave = () => { try { localStorage.setItem(EXT_ORDER_KEY, JSON.stringify(extOrder)) } catch (_e) {} }
+  // 把当前真实存在的 id 并进 order：新装扩展追加到队尾，已卸载的 id 丢掉（防 localStorage 长草）
+  function extOrderSync(ids) {
+    const list = (ids || []).slice()
+    if (!list.length) return extOrder
+    const kept = extOrder.filter((id) => list.includes(id))
+    for (const id of list) if (!kept.includes(id)) kept.push(id)
+    if (kept.join('\u0000') !== extOrder.join('\u0000')) extOrder = kept
+    return extOrder
+  }
+  function extMove(id, dir) {
+    const i = extOrder.indexOf(id)
+    if (i < 0) return false
+    const j = i + dir
+    if (j < 0 || j >= extOrder.length) return false
+    const t = extOrder[i]; extOrder[i] = extOrder[j]; extOrder[j] = t
+    extOrderSave(); applyExtHidden(); return true
+  }
+  function extResetOrder() { extOrder = []; extOrderSave(); applyExtHidden() }
+  // shadow DOM 里当前的扩展（按组件给的顺序），供自定义面板与 order 同步共用
+  function extLiveIds() {
+    if (!extListEl || !extListEl.shadowRoot) return []
+    return Array.from(extListEl.shadowRoot.querySelectorAll('.action')).map((b) => b.id).filter(Boolean)
+  }
   // 把偏好落到 shadow DOM 的按钮上。组件自己不认识我们的偏好，而且它每次重渲染
   // （切标签、badge 变化）都会新建/移除节点 —— 所以既要立刻应用，也要盯住变化重放。
   function applyExtHidden() {
     if (!extListEl || !extListEl.shadowRoot) return 0
-    const btns = extListEl.shadowRoot.querySelectorAll('.action')
+    const btns = Array.from(extListEl.shadowRoot.querySelectorAll('.action'))
+    // 先把 order 与真实按钮对齐（新装扩展补到队尾），再按 order 落 CSS order
+    extOrderSync(btns.map((b) => b.id).filter(Boolean))
     let visible = 0
     for (const b of btns) {
       const hide = extIsHidden(b.id)
       b.style.display = hide ? 'none' : ''
+      const idx = extOrder.indexOf(b.id)
+      // 未列入 order 的排最后（用一个大偏移而不是删掉，保证相对顺序仍是组件原序）
+      b.style.order = String(idx < 0 ? 9000 : idx)
       if (!hide) visible++
     }
     // 没有可显示的扩展就整段不占位（连同「拓展」这行标题一起吃进去）
@@ -2276,8 +2396,8 @@
   for (const ev of ['mousedown', 'contextmenu']) {
     umScrim.addEventListener(ev, (e) => { e.preventDefault(); closeUMenu() })
   }
-  // 定制面板（工具栏 / 插件栏）的挡板：与 umScrim 分开建，生命周期各自独立 ——
-  // 两张面板互斥、同一时刻最多开一张，所以挡板可以共用一张，但绝不能和右键菜单共用
+  // 定制面板（工具栏 / 插件栏 / 扩展栏 / 书签栏）的挡板：与 umScrim 分开建，生命周期各自独立 ——
+  // 面板互斥、同一时刻最多开一张，所以挡板可以共用一张，但绝不能和右键菜单共用
   // （右键菜单可能从面板里弹出来，退出时只关自己那张，不会把面板的 open 一起摘掉）。
   const panelScrim = document.createElement('div')
   panelScrim.className = 'panel-scrim'
@@ -2287,8 +2407,12 @@
   for (const ev of ['mousedown', 'contextmenu']) {
     panelScrim.addEventListener(ev, (e) => {
       e.preventDefault()          // 挡板只负责「关掉」，不把这一下点击递给下面的网页
-      closeToolbarCust()
-      closePlugbarCust()
+      // 挡板 = 点「别处」，所有定制面板一起收；逐张 close 会在最后一张身上再打开挡板
+      for (const id of ['toolbar-cust', 'plugbar-cust', 'extbar-cust', 'pinsbar-cust']) {
+        const el = document.getElementById(id)
+        if (el) el.classList.remove('open')
+      }
+      closePanelScrim()
     })
   }
   function umChip(p) {
@@ -2529,8 +2653,11 @@
       const btn = path.find((el) => el && el.tagName === 'BUTTON' && el.classList && el.classList.contains('action'))
       const goManage = () => gotoSettingsPage('extensions')
       const x = e.clientX, y = e.clientY
+      // 空白处只有「自定义扩展栏…」这一项（与插件栏空槽、书签栏空白完全同构）：
+      // 三段侧边栏的空白右键都只回答一件事——「这一栏怎么摆」。
+      // 「管理扩展…」仍然可达：右键任意扩展图标就有（那是扩展自己的动作）。
       if (!btn) {
-        openUMenu([{ icon: 'puzzle', label: '管理扩展…', onclick: goManage }], x, y)
+        openUMenu([{ icon: SB_CUST.ext.icon, label: SB_CUST.ext.label, onclick: SB_CUST.ext.open }], x, y)
         return
       }
       const id = btn.id
@@ -2564,6 +2691,9 @@
           },
         })
         items.push({ icon: 'settings', label: '管理扩展…', onclick: goManage })
+        // 自定义栏入口恒为最后一项，前面用分隔线隔开（三段统一规则）
+        items.push({ sep: true })
+        items.push({ icon: SB_CUST.ext.icon, label: SB_CUST.ext.label, onclick: SB_CUST.ext.open })
         openUMenu(items, x, y)
       }
       const cached = extMeta[id]
@@ -2588,7 +2718,7 @@
     if (!p) {
       // 空槽位 / 网格空白处：右键先出单项菜单，和扩展栏空槽一致。
       // 以前这里直接弹定制面板 —— 同一排图标，空白处右键一个开菜单一个开面板，手感对不上。
-      openUMenu([{ icon: 'grid', label: '自定义插件栏…', onclick: () => openPlugbarCust() }], e.clientX, e.clientY)
+      openUMenu([{ icon: SB_CUST.plugins.icon, label: SB_CUST.plugins.label, onclick: SB_CUST.plugins.open }], e.clientX, e.clientY)
       return
     }
     const items = []
@@ -2613,7 +2743,7 @@
       },
     })
     items.push({ sep: true })
-    items.push({ icon: 'grid', label: '自定义插件栏…', onclick: () => openPlugbarCust() })
+    items.push({ icon: SB_CUST.plugins.icon, label: SB_CUST.plugins.label, onclick: SB_CUST.plugins.open })
     openUMenu(items, e.clientX, e.clientY)
   })
 
@@ -3050,14 +3180,36 @@
       if (e.channel === 'ol-pw-hide') { pwClose(); return }
       hostEvents.emit('webview-ipc', wv, e)
     })
+    // 焦点 ↔ t.focus 双向同步（2026-11-03）：focus 决定 ⌘+ / ⌘- / ⌘0 缩哪一栏
+    // （findWv → activeWvOf 只认 t.focus）。过去只有「第二栏获得焦点 → focus = 2」这一向，
+    // 点回主栏时 focus 永远停在 2 → ⌘- 只缩右栏，点左栏也救不回来。这里补齐反方向。
     wv.addEventListener('focus', () => {
       if (palOpen) closePalette()
       const r = roleOf(wv)
-      if (r && r.isPane && r.tab.pane2 === r.rec && r.tab.focus !== 2) {
-        r.tab.focus = 2
-        if (r.tab.id === activeId) { urlbar.value = wv.getAttribute('src') || ''; renderTabs() }
+      if (!r) return
+      if (r.isPane) {
+        if (r.tab.pane2 === r.rec) syncFocusUI(r.tab, 2)
+      } else {
+        syncFocusUI(r.tab, 1)   // 无分栏时 focus 恒为 1，helper 里直接返回，不做无谓重渲染
       }
     })
+  }
+
+  // 只改「当前聚焦栏」的记录与本地 UI（地址栏 / 侧边栏高亮 / 刷新键），**不**上报扩展系统。
+  // 上报统一留在 focusPane / activate：它们靠 changed 守卫断掉
+  // activate → notifyActiveTab → ext-select-tab → activate 的回环（见 activate 注释），
+  // 在这里再补一次上报就是给那个回环续命。
+  function syncFocusUI(t, n) {
+    if (!t || t.focus === n) return false
+    if (n === 2 && !t.pane2) return false
+    t.focus = n
+    if (t.id === activeId) {
+      const wv = activeWvOf(t)
+      urlbar.value = (wv && wv.getAttribute('src')) || ''
+      renderTabs()
+      updateReloadBtn()
+    }
+    return true
   }
 
   // ===== 密码自动填充（壳层侧，2026-10-28）=====
@@ -4085,17 +4237,37 @@
 
   // —— 自定义浮层：拖入/拖出/排序/恢复默认 ——
   let tcDragId = null
-  // 两张面板互斥：开一张先把另一张关掉，否则从两个入口连着开会在左上角叠成一摞。
-  // 挡板跟着一起开关 —— 它是「面板开着」的伴生状态，不该由调用方分别记。
-  function openToolbarCust() {
-    closePlugbarCust()
-    renderToolbarCust()
-    document.getElementById('toolbar-cust').classList.add('open')
+  // 四张自定义面板（工具栏 / 插件栏 / 扩展栏 / 书签栏）互斥：任意时刻最多开一张。
+  // 挡板是「有面板开着」的伴生状态，统一由 openCustPanel / closeCustPanel 维护，
+  // 调用方不再各自判断「另一张关没关」——那种写法每加一张面板都要改所有 close。
+  const CUST_PANEL_IDS = ['toolbar-cust', 'plugbar-cust', 'extbar-cust', 'pinsbar-cust']
+  function custPanelOpen(id) {
+    const el = document.getElementById(id)
+    return !!(el && el.classList.contains('open'))
+  }
+  function custAnyOpen() { return CUST_PANEL_IDS.some(custPanelOpen) }
+  function openCustPanel(id) {
+    for (const other of CUST_PANEL_IDS) {
+      if (other === id) continue
+      const el = document.getElementById(other)
+      if (el) el.classList.remove('open')
+    }
+    const el = document.getElementById(id)
+    if (el) el.classList.add('open')
     openPanelScrim()
   }
+  function closeCustPanel(id) {
+    const el = document.getElementById(id)
+    if (el) el.classList.remove('open')
+    if (custAnyOpen()) openPanelScrim(); else closePanelScrim()
+  }
+  // 两张面板互斥：开一张先把另一张关掉，否则从两个入口连着开会在左上角叠成一摞。
+  function openToolbarCust() {
+    renderToolbarCust()
+    openCustPanel('toolbar-cust')
+  }
   function closeToolbarCust() {
-    document.getElementById('toolbar-cust').classList.remove('open')
-    if (!document.getElementById('plugbar-cust').classList.contains('open')) closePanelScrim()
+    closeCustPanel('toolbar-cust')
   }
 
   function tcItem(a, pinned, full) {
@@ -4203,14 +4375,11 @@
 
   // ===== 插件栏定制：与工具栏同款交互（拖拽增删排序），数据 = miniarc.pluginbar =====
   function openPlugbarCust() {
-    closeToolbarCust()
     renderPlugbarCust()
-    document.getElementById('plugbar-cust').classList.add('open')
-    openPanelScrim()
+    openCustPanel('plugbar-cust')
   }
   function closePlugbarCust() {
-    document.getElementById('plugbar-cust').classList.remove('open')
-    if (!document.getElementById('toolbar-cust').classList.contains('open')) closePanelScrim()
+    closeCustPanel('plugbar-cust')
   }
   let pcDragId = null
 
@@ -4290,6 +4459,180 @@
     cust.querySelector('.pc-mgr').onclick = () => { closePlugbarCust(); openSettingsAt('plugins') }
     document.addEventListener('mousedown', (e) => {
       if (cust.classList.contains('open') && !cust.contains(e.target)) closePlugbarCust()
+    })
+  }
+  // ===== 扩展栏定制（2026-11-03）=====
+  // 与插件栏同款观感，但**刻意不做拖拽**：扩展按钮活在 <browser-action-list> 的 shadow DOM 里，
+  // 拖拽排序要跨 shadow 边界算落点，性价比极低。改用显式的 ↑ ↓ 两个按钮 —— 排序结果落在
+  // miniarc.ext.order，由 applyExtHidden() 转成 CSS order 交给组件自己排。
+  function openExtbarCust() {
+    renderExtbarCust()
+    openCustPanel('extbar-cust')
+    // 名字来自主进程清单，冷启动时是空的：拿到后补一次渲染（顺序不会因此变）
+    loadExtMeta().then(() => { if (custPanelOpen('extbar-cust')) renderExtbarCust() })
+  }
+  function closeExtbarCust() {
+    closeCustPanel('extbar-cust')
+  }
+  // shadow DOM 里 id → title，作为没有 extMeta 时的兜底名字
+  function extLiveTitles() {
+    const map = {}
+    if (!extListEl || !extListEl.shadowRoot) return map
+    for (const b of extListEl.shadowRoot.querySelectorAll('.action')) if (b.id) map[b.id] = b.title || ''
+    return map
+  }
+  function ecItem(id, idx, total, hidden) {
+    const titles = extLiveTitles()
+    const meta = extMeta[id] || {}
+    const name = meta.name || titles[id] || id
+    const div = document.createElement('div')
+    div.className = 'tc-item static'
+    const ico = document.createElement('span')
+    ico.className = 'tc-ico'
+    ico.innerHTML = icon('puzzle', 14)
+    const t = document.createElement('span')
+    t.className = 'tc-label'
+    t.textContent = name
+    t.title = name
+    div.append(ico, t)
+    // mk 的第三个参数是「按钮内容」：ICONS 白名单里没有上下箭头，排序箭头直接用字形，
+    // 其余（＋/✕）仍走 icon()，两套都落在同一个按钮样式上。
+    const mk = (glyph, label, disabled, onclick, cls) => {
+      const b = document.createElement('button')
+      b.className = cls || 'tc-mv'
+      b.title = label
+      b.setAttribute('aria-label', label)
+      if (disabled) b.disabled = true
+      if (glyph === '↑' || glyph === '↓') b.textContent = glyph
+      else b.innerHTML = icon(glyph, 12)
+      if (!disabled) b.onclick = (e) => { e.stopPropagation(); onclick() }
+      return b
+    }
+    if (!hidden) {
+      div.appendChild(mk('↑', '上移', idx <= 0, () => { extMove(id, -1); renderExtbarCust() }))
+      div.appendChild(mk('↓', '下移', idx >= total - 1, () => { extMove(id, 1); renderExtbarCust() }))
+    }
+    div.appendChild(mk(hidden ? 'plus' : 'x', hidden ? '显示到扩展栏' : '移到已隐藏', false, () => {
+      extSetHidden(id, !hidden)
+      renderExtbarCust()
+      showToast(hidden ? '「' + name + '」已显示到扩展栏' : '「' + name + '」已从扩展栏移除 · 功能照常运行')
+    }, hidden ? 'tc-add' : 'tc-x'))
+    return div
+  }
+  function renderExtbarCust() {
+    const live = extLiveIds()
+    extOrderSync(live)                       // 新装的扩展补到队尾，卸载的清掉
+    // 只画 shadow DOM 里真有的 id：order 里残留的、已卸载的扩展没法操作
+    const shown = extOrder.filter((id) => live.includes(id) && !extIsHidden(id))
+    const hidden = extOrder.filter((id) => live.includes(id) && extIsHidden(id))
+    const pinnedEl = document.getElementById('ec-pinned')
+    const availEl = document.getElementById('ec-avail')
+    if (!pinnedEl || !availEl) return
+    pinnedEl.innerHTML = ''
+    availEl.innerHTML = ''
+    if (!shown.length) pinnedEl.innerHTML = '<div class="tc-empty">扩展栏没有可见的扩展</div>'
+    else shown.forEach((id, i) => pinnedEl.appendChild(ecItem(id, i, shown.length, false)))
+    if (!hidden.length) availEl.innerHTML = '<div class="tc-empty">没有隐藏的扩展</div>'
+    else hidden.forEach((id) => availEl.appendChild(ecItem(id, 0, 0, true)))
+  }
+  {
+    const cust = document.getElementById('extbar-cust')
+    cust.querySelector('.tc-close').onclick = closeExtbarCust
+    cust.querySelector('.tc-reset').onclick = () => {
+      extResetOrder()                                       // 清空 order = 回到组件原序
+      extHidden = []; extHideSave()                         // 清空隐藏 = 全部显示
+      applyExtHidden(); renderExtbarCust()
+    }
+    document.addEventListener('mousedown', (e) => {
+      if (cust.classList.contains('open') && !cust.contains(e.target)) closeExtbarCust()
+    })
+  }
+
+  // ===== 书签栏定制（2026-11-03）=====
+  // 顺序不归壳层管：书签插件自己按 node.order 排。这里只做「从侧边栏移除（取消 pin）」，
+  // 并把移除过的 id 记一笔，好让「恢复默认」有东西可恢复 —— 否则那个按钮是个死按钮。
+  const PINSBAR_REMOVED_KEY = 'miniarc.pinsbar.removed'
+  let pinsbarRemoved = []
+  try { pinsbarRemoved = JSON.parse(localStorage.getItem(PINSBAR_REMOVED_KEY) || '[]') } catch (_e) { pinsbarRemoved = [] }
+  if (!Array.isArray(pinsbarRemoved)) pinsbarRemoved = []
+  const pinsbarRemovedSave = () => { try { localStorage.setItem(PINSBAR_REMOVED_KEY, JSON.stringify(pinsbarRemoved)) } catch (_e) {} }
+
+  function openPinsbarCust() {
+    renderPinsbarCust()
+    openCustPanel('pinsbar-cust')
+  }
+  function closePinsbarCust() {
+    closeCustPanel('pinsbar-cust')
+  }
+  // 插件契约的 ctx 是白名单转发（plugins/registry.js 的 makeCtx 逐键挑），
+  // initHost 里新加的键不会自动传给插件 —— 书签插件在另一个文件、又拿不到 ctx 的新键，
+  // 所以这里挂一个 window 桥，与 window.__olTheme 同一套先例（壳层能力 → 窗口级窄接口）。
+  // 插件侧先认 ctx.pinsbarCust（将来 registry 补了转发就自动走正规通道），再退回这个桥。
+  window.__olPinsbarCust = () => openPinsbarCust()
+  function bcItem(entry) {
+    const node = entry.node
+    const div = document.createElement('div')
+    div.className = 'tc-item static'
+    const ico = document.createElement('span')
+    ico.className = 'tc-ico'
+    const src = node.fav || ''
+    if (src) {
+      const img = document.createElement('img')
+      img.src = src
+      img.style.cssText = 'width:14px;height:14px;border-radius:3px;display:block'
+      img.onerror = () => { ico.innerHTML = icon('bookmark', 14) }
+      ico.appendChild(img)
+    } else {
+      ico.innerHTML = icon('bookmark', 14)
+    }
+    const t = document.createElement('span')
+    t.className = 'tc-label'
+    const name = node.name || node.url || ''
+    t.textContent = name
+    t.title = node.url || name
+    div.append(ico, t)
+    const x = document.createElement('button')
+    x.className = 'tc-x'
+    x.title = '从侧边栏移除'
+    x.setAttribute('aria-label', '从侧边栏移除')
+    x.innerHTML = icon('x', 12)
+    x.onclick = (e) => {
+      e.stopPropagation()
+      BM.setPinned(node.id, false)
+      if (!pinsbarRemoved.includes(node.id)) { pinsbarRemoved.push(node.id); pinsbarRemovedSave() }
+      renderPinsbarCust()
+      showToast('「' + name + '」已从侧边栏移除')
+    }
+    div.appendChild(x)
+    return div
+  }
+  function renderPinsbarCust() {
+    const el = document.getElementById('bc-pinned')
+    if (!el) return
+    let items = []
+    try { items = BM.pinnedItems() } catch (_e) { items = [] }
+    el.innerHTML = ''
+    if (!items.length) {
+      el.innerHTML = '<div class="tc-empty">侧边栏还没有钉住的书签 · 右键任一书签「钉到侧边栏」</div>'
+      return
+    }
+    for (const it of items) el.appendChild(bcItem(it))
+  }
+  {
+    const cust = document.getElementById('pinsbar-cust')
+    cust.querySelector('.tc-close').onclick = closePinsbarCust
+    cust.querySelector('.tc-reset').onclick = () => {
+      // 恢复默认 = 把在本面板移除过的书签重新钉回去（顺序仍由插件自己决定，壳层不插手）
+      let n = 0
+      for (const id of pinsbarRemoved.slice()) {
+        try { if (BM.byId(id)) { BM.setPinned(id, true); n++ } } catch (_e) {}
+      }
+      pinsbarRemoved = []; pinsbarRemovedSave()
+      renderPinsbarCust()
+      showToast(n ? '已恢复 ' + n + ' 个书签' : '没有需要恢复的书签')
+    }
+    document.addEventListener('mousedown', (e) => {
+      if (cust.classList.contains('open') && !cust.contains(e.target)) closePinsbarCust()
     })
   }
   // 右键工具栏 = 定制入口（Chrome 的 customize toolbar 语义）
@@ -4980,11 +5323,15 @@
     if (findOpen) { closeFind(); return true }
     if (dlPanel.classList.contains('open')) { dlToggle(false); return true }
     if (settingsEl.classList.contains('open')) { closeSettings(); return true }
-    // 两张定制面板同级、互斥，Esc 收掉正开着的那张（漏了插件栏那半，它会留到下一次点击）
+    // 四张定制面板同级、互斥，Esc 收掉正开着的那一张（漏一张，它就会留到下一次点击）
     const tc = document.getElementById('toolbar-cust')
     if (tc && tc.classList.contains('open')) { closeToolbarCust(); return true }
     const pc = document.getElementById('plugbar-cust')
     if (pc && pc.classList.contains('open')) { closePlugbarCust(); return true }
+    const ec = document.getElementById('extbar-cust')
+    if (ec && ec.classList.contains('open')) { closeExtbarCust(); return true }
+    const bc = document.getElementById('pinsbar-cust')
+    if (bc && bc.classList.contains('open')) { closePinsbarCust(); return true }
     if (pluginPanel.classList.contains('open')) { closePluginPanel(); return true }
     const bar = window.OpenLoom && OpenLoom._bar
     if (bar && bar.isOpen && bar.isOpen()) { bar.close(); return true }
@@ -7328,6 +7675,12 @@
       // 避免每个插件自己画一套浮层——那样层级和圆角迟早走形
       menu: (items, x, y) => openUMenu(items || [], x || 0, y || 0),
       closeMenu: () => closeUMenu(),
+      // 书签栏定制面板（2026-11-03）：插件只负责「我要打开那个面板」，面板本身归壳层 ——
+      // 与 sidebarslot 的分工一致，插件不画壳层的面板。
+      // 注意：makeCtx 是逐键白名单转发，这个键现在**到不了**插件手里；
+      // 真正生效的是下面 openPinsbarCust 旁的 window.__olPinsbarCust。留着它是因为
+      // registry 补转发后插件侧第一优先级就会走到这里，不必再改壳层。
+      pinsbarCust: () => openPinsbarCust(),
       // 插件自绘的**全屏浮层**（书签管理页这类）在这里认领 Esc。
       // 后进先出：谁最后开谁先收，与堆叠顺序天然一致。
       // 为什么不给插件一个固定的 window.OpenLoom._xxx 槽：那是「某个插件专用」的写法，

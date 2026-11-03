@@ -472,6 +472,16 @@
   //
   // `renameEl`：能就地改名的那块文字。瓦片/行有，侧边栏图标没有 → 那一项置灰，
   // 而不是给一个点了没反应的按钮。
+  // 「自定义书签栏」入口的唯一出口。三级兜底，每一级都是「点了要有反应」：
+  //   ① ctx.pinsbarCust —— 契约里的正路（registry 转发后自动可用）
+  //   ② window.__olPinsbarCust —— 壳层挂的窄接口（当前实际走这条：makeCtx 是白名单转发，
+  //      宿主新增的键不会自动透传；跨文件就只剩窗口级接口可用，与 __olTheme 同理）
+  //   ③ 书签管理页 —— 连壳层桥都没有（旧外壳 / 单文件调试）时的兜底，总比死条目强
+  function pinsbarCust() {
+    if (ctx && typeof ctx.pinsbarCust === 'function') { ctx.pinsbarCust(); return }
+    if (typeof window.__olPinsbarCust === 'function') { window.__olPinsbarCust(); return }
+    openMgr()
+  }
   // 标题行里的站点图标：复用壳层的 .pm-chip 尺寸（18×18），图片按 4px 圆角切。
   // 用 iconSrc 而不是直接读 node.fav —— 16×16 的 fav 拉到 18px 再上 2x 屏会糊，
   // iconSrc 已经优先返回壳层缓存的那张大图。
@@ -525,6 +535,10 @@
       { sep: true },
       // 管理入口放末尾：菜单里凡是「跳出当前上下文」的动作都收在最后，和扩展/插件两段一致
       { icon: 'bookmark', label: '书签管理页…', onclick: () => openMgr() },
+      // 「自定义书签栏…」恒定是最后一项（2026-11-03）：三段侧边栏同一套摆放规则 ——
+      // 点具体条目 = 标题 + 动作 + 分隔 + 自定义栏，这里刚好接在管理页后面。
+      { sep: true },
+      { icon: 'bookmark', label: '自定义书签栏…', onclick: () => pinsbarCust() },
     ], opts.x || 0, opts.y || 0)
   }
 
@@ -785,6 +799,17 @@
   function refreshPins() {
     const slot = ctx && ctx.sidebarSlot ? ctx.sidebarSlot() : null
     if (!slot) return
+    // 空白处右键也要有菜单（2026-11-03）：此前只给每个 .sb-pin 绑了 oncontextmenu，
+    // 点格子之间的空隙完全没反应 —— 而「自定义书签栏」正是从那里进去最自然。
+    // 绑在容器上而不是每个格子：refreshPins 会反复跑，绑子节点要每次重绑且必然漏掉空隙。
+    if (!slot.dataset.pinsMenu) {
+      slot.dataset.pinsMenu = '1'
+      slot.addEventListener('contextmenu', (e) => {
+        // 格子自己的 oncontextmenu 已经 stopPropagation，能走到这里的就是空白/段落标题
+        e.preventDefault()
+        ctx.menu([{ icon: 'bookmark', label: '自定义书签栏…', onclick: () => pinsbarCust() }], e.clientX, e.clientY)
+      })
+    }
     const items = ctx.bookmarks().pinnedItems()
     slot.innerHTML = ''
     for (const x of items) {
