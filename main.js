@@ -2536,7 +2536,12 @@ app.whenReady().then(async () => {
       const msg = String(d.message || '')
       if (!msg) return
       const isErr = lvl >= 2 || /error|fail|not defined|undefined/i.test(msg)
-      if (isErr && !swLogSeen.has(msg)) {
+      // 假阳性过滤：e-c-e 会把每次 chrome.* 调用打成
+      //   `browserAction.setIcon (result) undefined`
+      // —— 那是「这个 API 没有返回值」，不是错误。早先 /undefined/i 直接匹配，
+      // 于是每次启动都刷三条假的 [sw-error]，把真的报警淹掉一半。
+      const isApiNoReturn = /^\S+ \(result\) undefined$/.test(msg)
+      if (isErr && !isApiNoReturn && !swLogSeen.has(msg)) {
         // 去抖：扩展出错时同一句会刷几十遍，只留首次，避免淹没启动日志
         swLogSeen.add(msg)
         console.log(`[sw-error] ${msg.slice(0, 300)}`)

@@ -635,6 +635,8 @@ your Chrome data），用的是 Chromium 自带的 importer。OpenLoom 是 Elect
 | `content_scripts` 的 `css` | 注入成 user stylesheet（**不进 `document.styleSheets`**，须查 computed style） | ✅ |
 | `chrome.tabs.sendMessage` + `frameId` | SW → CS 定向往返 | ✅ |
 | 端到端（CS 触发 → SW → scripting → 页面浮层） | `tools/probe-overlay`：`overlayMounted:true` | ✅ |
+| 扩展 SW 错误可观测 | 修复签名后 `[sw-error]` 真实输出，并用 `tools/verify-sw-log.js` 回归 | ✅（本次修好） |
+| 扩展 SW 里 `browser.*` 完整度 | 仅 6 个键，缺 `contextMenus`/`storage`/`browserAction` | ⚠️ 见下 |
 
 **排查中修掉的两个真 bug（main.js）**
 1. `ses.serviceWorkers.on('console-message')` 签名是 `(event, details)`，日志在**第二个**参数。
@@ -656,6 +658,28 @@ your Chrome data），用的是 Chromium 自带的 importer。OpenLoom 是 Elect
   只能靠 computed style 判定。早期探针据此误判「CSS 没注入」。
 - `bw-probe.js` 的 verdict 判定不能用 `/undefined/i` 过滤 SW 日志——e-c-e 会把每次
   API 调用打成 `browserAction.setIcon (result) undefined`（API 无返回值），会恒判失败。
+  同理 `main.js` 的 `[sw-error]` 过滤也得先排除这种假阳性，否则每次启动固定刷三条假错误。
+- **service-worker 型 preload 给扩展 SW 打桩，一律无效**：`registerPreloadScript({type:
+  'service-worker'})` 对 e-c-e 加载的扩展 SW 不执行（试过补 `browser.*` 缺键，垫片代码
+  一行都没跑）。想记录扩展 SW 内部行为，唯一可行的路子是**改扩展自己的 SW 入口**
+  （`importScripts('background.js')` 包装壳），这也是当初查 Bitwarden 的手段。
+
+**扩展 SW 里 `browser` 是个残缺命名空间（重要）**
+Electron 给扩展 SW 注入的 `browser` 只有六个键：`dom` / `extension` / `i18n` /
+`management` / `runtime` / `tabs`——**没有 `contextMenus`、`storage`、`browserAction`**。
+而 `chrome` 是完整的（18 个键）。
+
+后果：像 Eagle 这样「先判 `browser.runtime` 存在，有就走 `browser` 分支」的扩展，
+会拿到 `browser.contextMenus === undefined`，然后在 `this.contextMenus.removeAll(...)`
+上抛 `TypeError: Cannot read properties of undefined (reading 'removeAll')`。
+它的构造器里那句 `if ("undefined" == typeof chrome || !chrome?.contextMenus) throw`
+根本走不到，因为分支根本没进 chrome。
+
+这不是 Eagle 的 bug，也不是 OpenLoom 少注入——是两端假设不一致。已知影响：Eagle
+的右键「保存到 Eagle」菜单挂不上（其余功能正常）。后续若要兼容这类扩展，可选做法：
+① 自己维护一份 `browser.*` 兼容层（需从零实现 contextMenus/storage 转发）；
+② 加载扩展时检测 manifest 并改写其 SW 入口补垫片（侵入性强，暂不做）；
+③ 接受现状并在兼容性列表里写明。当前选 ③。
 
 **Bitwarden 专项结论**：OpenLoom 侧链路正常，但 Bitwarden 的 autofill 要求账号
 处于 **Unlocked** 状态。未登录时 `startMonitoringFrame` 直接
