@@ -2504,15 +2504,16 @@ app.whenReady().then(async () => {
     },
   })
   // 向所有渲染进程（含 webview）注入 chrome.* API 预载脚本。
-  // Electron 35+：registerPreloadScript 按类型注册——MV3 扩展的后台 service worker
-  // 必须单独注册 service-worker 型预载，否则 SW 起不来（registration failed）。
-  // Electron < 35（本机实测装的是 33.x，e-c-e@7 未发 npm 只有 GitHub 版）：
-  // 回落 setPreloads（仅 frame 型；MV3 SW 预载缺失是旧内核已知限制）。
-  const extPreload = require.resolve('electron-chrome-extensions/preload')
-  if (typeof ses.registerPreloadScript === 'function') {
-    ses.registerPreloadScript({ type: 'frame', filePath: extPreload })
-    ses.registerPreloadScript({ type: 'service-worker', filePath: extPreload })
-  } else {
+  // 【2026-11-03 修正】这里原本又手动 registerPreloadScript 了一遍，但
+  // ElectronChromeExtensions 的构造函数内部 prependPreload() 已经用固定 id
+  // （crx-mv2-preload / crx-mv3-preload）注册过 frame 与 service-worker 两种类型。
+  // 再注册一次不会报错（因为不带 id），但会让每个 renderer 和每个扩展 SW 都拿到
+  // **两份** preload：chrome.* API 被包两层，SW 里那句 `location is not defined`
+  // 也重复报一遍。实测 getPreloadScripts() 从 2 项变成 4 项。
+  // 所以这里保留注释、不再注册；仍兼容 Electron < 35（那时 e-c-e 走 setPreloads，
+  // 只有 frame 型、MV3 SW 预载缺失是旧内核已知限制）。
+  if (typeof ses.registerPreloadScript !== 'function') {
+    const extPreload = require.resolve('electron-chrome-extensions/preload')
     ses.setPreloads([extPreload])
   }
   // crx:// 协议：给外壳侧的 <browser-action-list> 提供扩展图标
@@ -2522,16 +2523,28 @@ app.whenReady().then(async () => {
   // 为什么要有：扩展后台崩掉时，界面上只表现为「点了没反应」，主进程默认什么也不打，
   // 排查只能靠 MINI_ARC_EXT_TEST 那种一次性冒烟测试（还会 20s 后自杀）。
   // 这里只转发 error/warning 与带前缀的日志，避免正常的 info 刷屏。
+  // 同一句重复报错只留首次（扩展崩溃/重试时会连刷几十遍）。
+  const swLogSeen = new Set()
   try {
-    ses.serviceWorkers.on('console-message', (e) => {
-      const lvl = String((e && e.level) || '')
-      const msg = String((e && (e.message || e.text)) || '')
+    // 注意签名：Electron 的 serviceWorkers 'console-message' 是 (event, details)，
+    // 日志内容在【第二个】参数里。2026-11-03 之前这里写成单参数 `(e) => e.message`，
+    // 于是 e 恒为 event、e.message 恒为 undefined，[sw-error] 一次也没打出来过 ——
+    // 排查 MV3 扩展时等于瞎了半个月。别再改回单参数。
+    ses.serviceWorkers.on('console-message', (_event, details) => {
+      const d = details || {}
+      const lvl = Number(d.level) // 0=verbose 1=info 2=warning 3=error
+      const msg = String(d.message || '')
       if (!msg) return
-      const isErr = lvl === 'error' || lvl === 'warning' || /error|fail|not defined|undefined/i.test(msg)
-      if (isErr) console.log(`[sw-error] ${msg.slice(0, 300)}`)
+      const isErr = lvl >= 2 || /error|fail|not defined|undefined/i.test(msg)
+      if (isErr && !swLogSeen.has(msg)) {
+        // 去抖：扩展出错时同一句会刷几十遍，只留首次，避免淹没启动日志
+        swLogSeen.add(msg)
+        console.log(`[sw-error] ${msg.slice(0, 300)}`)
+      }
     })
-    ses.serviceWorkers.on('registration-completed', (e) => {
-      console.log('[sw] 已注册:', (e && (e.scope || e.versionId)) || '')
+    ses.serviceWorkers.on('registration-completed', (_event, details) => {
+      // 同样在第二个参数里，只有 scope（无 versionId）。
+      console.log('[sw] 已注册:', (details && details.scope) || '')
     })
   } catch (err) { console.log('[sw] console 转发不可用:', err.message) }
 
@@ -3244,16 +3257,17 @@ app.whenReady().then(async () => {
   // 隐藏窗口加载 xiumi.us，转发页面控制台——内容脚本注入失败会在这里现形
   if ((process.env.OPENLOOM_EXT_TEST || process.env.MINI_ARC_EXT_TEST)) {
     console.log('[test] declarativeNetRequest API:', typeof ses.declarativeNetRequest)
-    ses.serviceWorkers.on('console-message', (e) => {
-      console.log('[sw-console]', String((e && (e.message || e.text)) || JSON.stringify(e)).slice(0, 250))
+    ses.serviceWorkers.on('console-message', (_event, details) => {
+      const d = details || {}
+      console.log('[sw-console]', String(d.message || '').slice(0, 250))
     })
-    ses.serviceWorkers.on('registration-completed', (e) => {
-      console.log('[sw] registration-completed:', JSON.stringify(e && e.versionId))
+    ses.serviceWorkers.on('registration-completed', (_event, details) => {
+      console.log('[sw] registration-completed:', JSON.stringify((details && details.scope) || ''))
     })
     const t = new BrowserWindow({ show: false, webPreferences: { webviewTag: false } })
-    t.webContents.on('console-message', (e) => {
-      const m = typeof e === 'string' ? e : (e.message || JSON.stringify(e))
-      console.log('[page-console]', String(m).slice(0, 300))
+    // 签名同 SW：(event, level, message, line, sourceId)。取 message 那一项。
+    t.webContents.on('console-message', (_event, level, message) => {
+      console.log('[page-console]', `[${level}]`, String(message || '').slice(0, 300))
     })
     t.loadURL('https://xiumi.us')
     setTimeout(() => {

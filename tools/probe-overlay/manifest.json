@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "probe-overlay",
+  "version": "0.1.0",
+  "background": { "service_worker": "sw.js" },
+  "permissions": ["tabs", "scripting", "storage"],
+  "host_permissions": ["https://*/*", "http://*/*"],
+  "content_scripts": [
+    { "matches": ["*://*/*"], "js": ["trigger.js"], "run_at": "document_start", "all_frames": true }
+  ]
+}

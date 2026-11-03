@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "bw-probe-ext",
+  "version": "0.0.4",
+  "description": "最小探针：确认 chrome.* API 在 electron-chrome-extensions 下的真实可用面",
+  "background": {
+    "service_worker": "sw.js"
+  },
+  "permissions": [
+    "activeTab",
+    "alarms",
+    "contextMenus",
+    "idle",
+    "notifications",
+    "offscreen",
+    "scripting",
+    "sidePanel",
+    "storage",
+    "tabs",
+    "webNavigation",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*/*",
+        "file:///*"
+      ],
+      "js": [
+        "cs.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}

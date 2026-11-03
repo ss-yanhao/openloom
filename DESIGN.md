@@ -619,7 +619,50 @@ your Chrome data），用的是 Chromium 自带的 importer。OpenLoom 是 Elect
 | 历史 | `History`（SQLite） | 复制副本 → 系统 `sqlite3 -readonly -json` 查询 `urls` | ✅ 已实现（近 N 天） |
 | Cookie | `Cookies`（SQLite，加密） | 同上取密文 + **钥匙串**密钥解密 → `POST /cookies` 灌进 session | ✅ 已实现（登录态继承实测通过） |
 | 密码 | `Login Data`（SQLite，同密钥） | 同一套解密可解，但**默认只统计不导出** | ⏸ 待定（需单独授权与产品形态） |
-| 扩展 | `Extensions/<id>/<ver>/` | 目录可 `loadExtension`（electron-chrome-extensions 已在用） | ⏸ 待验 MV3 service worker |
+| 扩展 | `Extensions/<id>/<ver>/` | 目录可 `loadExtension`（electron-chrome-extensions 已在用） | ✅ 已验（2026-11-03，见下） |
+
+**扩展可行性验收（2026-11-03 完成）**
+
+结论：`electron-chrome-extensions` 4.9.0 + Electron 44.7.0 下，MV3 扩展需要的基础设施**全部可用**。
+用 `tools/probe-*` 系列探针逐项验证，不依赖任何扩展的登录态：
+
+| 能力 | 验证方式 | 结果 |
+|---|---|---|
+| MV3 service worker 启动 | 加载最小 MV3 扩展，SW 顶层 `fetch` 回传 | ✅ |
+| `chrome.scripting.executeScript` | 决定性实验，返回 `[{documentId, frameId, result}]` | ✅ |
+| `chrome.scripting.insertCSS` | 同上 | ✅ |
+| manifest `content_scripts` 注入 | `all_frames` 两种都试，`data-*` 属性可见 | ✅ |
+| `content_scripts` 的 `css` | 注入成 user stylesheet（**不进 `document.styleSheets`**，须查 computed style） | ✅ |
+| `chrome.tabs.sendMessage` + `frameId` | SW → CS 定向往返 | ✅ |
+| 端到端（CS 触发 → SW → scripting → 页面浮层） | `tools/probe-overlay`：`overlayMounted:true` | ✅ |
+
+**排查中修掉的两个真 bug（main.js）**
+1. `ses.serviceWorkers.on('console-message')` 签名是 `(event, details)`，日志在**第二个**参数。
+   旧代码写成 `(e) => e.message`，`e` 恒为 event、`message` 恒为 undefined，
+   **`[sw-error]` 一次也没打出来过** —— 排查 MV3 扩展时等于瞎了半个月。
+   `registration-completed` 同样写错。
+2. preload 注册重复。e-c-e 构造函数内 `prependPreload()` 已用固定 id 注册 frame 与
+   service-worker 两种 preload；外部再注册一次不报错，但会让每个 renderer 与扩展 SW
+   都拿到两份（`getPreloadScripts()` 从 2 项变 4 项）。已删掉冗余注册。
+
+**踩过的坑（写下来免得再走一遍）**
+- **不要加 `--no-sandbox`**：会让 service-worker 型 preload 加载失败 → SW 里 `chrome`
+  变 undefined → 报 `Service worker registration failed. Status code: 15`。这是探针
+  造出来的假象，不是 OpenLoom 的缺陷。
+- **必须 `extensions.addTab(wc, win)`**：不登记，`chrome.tabs.query` 恒返回空数组，
+  扩展看不到任何标签，一个字节都不会注入。真实外壳在 `web-contents-created` 就登记，
+  探针必须复刻这个**时机**（在页面 dom-ready 之后才登记，会错过 `document_start`）。
+- **`document.styleSheets` 查不到注入的 CSS**：content script 的 css 走 user stylesheet，
+  只能靠 computed style 判定。早期探针据此误判「CSS 没注入」。
+- `bw-probe.js` 的 verdict 判定不能用 `/undefined/i` 过滤 SW 日志——e-c-e 会把每次
+  API 调用打成 `browserAction.setIcon (result) undefined`（API 无返回值），会恒判失败。
+
+**Bitwarden 专项结论**：OpenLoom 侧链路正常，但 Bitwarden 的 autofill 要求账号
+处于 **Unlocked** 状态。未登录时 `startMonitoringFrame` 直接
+`warning("Autofill monitoring disabled; the active account is logged out.")` 跳过。
+本机该扩展从未登录过（`Local Extension Settings/fhbimcbmpkcjejeohjhghdhjjanpooef/000003.log`
+里只有 `global_applicationId_appIdD` / `stateVersion` 等，无任何 account 项）。
+**因此 Bitwarden 自动填充需用户自行登录后才能实测**，这不是 OpenLoom 的能力缺陷。
 
 **macOS 两个硬前提（实测）**
 1. **TCC / 完全磁盘访问**：Chrome 数据目录受保护，未授权时 `fs.readdirSync` 直接

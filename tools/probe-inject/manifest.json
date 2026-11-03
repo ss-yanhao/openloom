@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "probe-inject",
+  "version": "0.1.0",
+  "background": { "service_worker": "sw.js" },
+  "permissions": ["tabs", "scripting", "storage"],
+  "host_permissions": ["<all_urls>"]
+}

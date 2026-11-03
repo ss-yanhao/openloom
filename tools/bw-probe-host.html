@@ -1,0 +1,7 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>bw-probe host</title></head>
+<body style="margin:0">
+<!-- 探针专用宿主：只有一个 webview，不带任何 OpenLoom 外壳逻辑。
+     用 index.html 会踩到外壳自己「加载即开 Bing」的初始化，测的就不是 Bitwarden 了。 -->
+<webview id="t" style="position:fixed;inset:0;width:100%;height:100%"></webview>
+</body></html>

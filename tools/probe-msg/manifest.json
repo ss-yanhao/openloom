@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "probe-msg",
+  "version": "0.1.0",
+  "background": { "service_worker": "sw.js" },
+  "permissions": ["tabs","scripting","storage"],
+  "content_scripts": [
+    { "matches": ["*://*/*"], "js": ["cs.js"], "run_at": "document_start", "all_frames": true }
+  ]
+}
