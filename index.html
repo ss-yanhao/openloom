@@ -1549,18 +1549,15 @@
   /* 钉满 8 个：可添加区的 ＋ 变成不可点，而不是点了没反应 */
   .tc-item .tc-add[disabled] { opacity: .35; cursor: not-allowed; }
   .tc-item .tc-add[disabled]:hover { background: none; color: var(--ol-text-tertiary); }
-  /* 上移 / 下移（2026-11-03）：扩展栏与书签栏自定义面板不做拖拽，改用显式箭头按钮排序。
-     按钮固定在右侧、始终占位，disabled 时只是变淡，避免行宽随可用操作数跳动。 */
-  .tc-item .tc-mv {
-    border: none; background: none; cursor: pointer; padding: 1px 3px; border-radius: 4px;
-    color: var(--ol-text-muted); display: flex; flex-shrink: 0;
+  /* 拖动排序的落点提示（2026-11-03）：一条 2px 蓝线插在会被插入的位置。
+     没有它的话，拖到两个条目之间时用户完全看不出会落在哪。 */
+  .tc-drop-line {
+    height: 2px; margin: 1px 4px; border-radius: 1px;
+    background: var(--ol-accent, #0071e3); box-shadow: 0 0 0 1px rgba(0,113,227,0.18);
   }
-  .tc-item .tc-mv:hover:not([disabled]) { background: var(--ol-line); color: var(--ol-text); }
-  .tc-item .tc-mv[disabled] { opacity: .25; cursor: default; }
   /* 自定义面板里的条目名（扩展名可能很长）：自己吃掉剩余宽度并截断，
-     否则长名字会把右侧的 ↑ ↓ ✕ 顶出面板 */
+     否则长名字会把右侧的 ✕ 顶出面板 */
   .tc-item .tc-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .tc-item.static { cursor: default; }
   .tc-empty { font-size: 11px; color: var(--ol-text-muted); padding: 6px 8px; }
   .tc-group .tc-quota { color: var(--ol-text-muted); }
   .tc-foot { display: flex; margin-top: 10px; }
@@ -1981,21 +1978,22 @@
   </div>
 
   <!-- 扩展栏定制（2026-11-03）：右键扩展栏空白处 / 扩展图标 / 段标题打开。
-       交互刻意不做拖拽（拖拽在 shadow DOM 里排行不稳），改用显式上移/下移按钮。 -->
+       面板本身是壳层画的普通 div，拖拽排序完全可行 —— 结果写回 miniarc.ext.order，
+       再由 applyExtHidden() 转成 CSS order 交给 <browser-action-list> 自己排。 -->
   <div id="extbar-cust">
     <h4>自定义扩展栏<button class="tc-close"></button></h4>
-    <div class="tc-group">已显示 · 用 ↑↓ 排序，点 ✕ 移到「已隐藏」</div>
+    <div class="tc-group">已显示 · 拖动排序，拖到下方或点 ✕ 移到「已隐藏」</div>
     <div class="tc-list" id="ec-pinned"></div>
     <div class="tc-group">已隐藏 · 点 ＋ 显示到扩展栏</div>
     <div class="tc-list" id="ec-avail"></div>
     <div class="tc-foot"><button class="tc-reset">恢复默认</button></div>
   </div>
 
-  <!-- 书签栏定制（2026-11-03）：只做「从侧边栏移除 / 恢复默认」，
-       顺序由书签插件自身的 order 字段决定，壳层不碰它的存储。 -->
+  <!-- 书签栏定制（2026-11-03）：拖动排序的顺序存在壳层的 miniarc.pinsbar.order，
+       由 BM.pinnedItems() 读 —— 侧边栏和本面板因此永远同序。 -->
   <div id="pinsbar-cust">
     <h4>自定义书签栏<button class="tc-close"></button></h4>
-    <div class="tc-group">显示在书签栏 · 点 ✕ 从侧边栏移除</div>
+    <div class="tc-group">显示在侧边栏 · 拖动排序，点 ✕ 从侧边栏移除</div>
     <div class="tc-list" id="bc-pinned"></div>
     <div class="tc-foot"><button class="tc-reset">恢复默认</button></div>
   </div>
@@ -4236,7 +4234,83 @@
   }
 
   // —— 自定义浮层：拖入/拖出/排序/恢复默认 ——
-  let tcDragId = null
+  // 四张面板（工具栏 / 插件栏 / 扩展栏 / 书签栏）共用这一套拖拽。
+  //
+  // 为什么要有这一层：早先工具栏和插件栏各自在 render 里 addEventListener('drop')，
+  // 而 render 会被反复调用（移一项、恢复默认、插件热载入都触发），监听器于是成倍累积，
+  // 一次 drop 会跑 N 遍。现在容器按 dataset 打标记只绑一次，插入位置每次由指针 Y 现算。
+  let custDrag = null            // 拖拽中的那一条：{ id, from, el }
+
+  function custClearMarks() {
+    for (const el of document.querySelectorAll('.tc-drop-line')) el.remove()
+  }
+
+  // 指针落点 → 插入下标（排除被拖的那一条自身，否则会数到一个已经被算进去的位置）
+  function custDropIndex(listEl, clientY) {
+    const items = [...listEl.children]
+      .filter(c => c.classList.contains('tc-item') && !(custDrag && c === custDrag.el))
+    for (let i = 0; i < items.length; i++) {
+      const r = items[i].getBoundingClientRect()
+      if (clientY < r.top + r.height / 2) return i
+    }
+    return items.length
+  }
+
+  // 插入位置的横线提示：没有它的话，拖到哪算哪全凭手感
+  function custShowLine(listEl, clientY) {
+    custClearMarks()
+    const idx = custDropIndex(listEl, clientY)
+    const items = [...listEl.children]
+      .filter(c => c.classList.contains('tc-item') && !(custDrag && c === custDrag.el))
+    const line = document.createElement('div')
+    line.className = 'tc-drop-line'
+    if (idx < items.length) listEl.insertBefore(line, items[idx])
+    else listEl.appendChild(line)
+  }
+
+  // 让一条变得可拖。from 用来区分「钉选区」和「可添加区」——同一个 id 在两边语义不同
+  function custDraggable(div, id, from) {
+    div.draggable = true
+    div.addEventListener('dragstart', (e) => {
+      custDrag = { id, from, el: div }
+      try { e.dataTransfer.setData('text/plain', id) } catch (_e) {}
+      e.dataTransfer.effectAllowed = 'move'
+      div.classList.add('dragging')
+    })
+    div.addEventListener('dragend', () => {
+      div.classList.remove('dragging')
+      custDrag = null
+      custClearMarks()
+      for (const l of document.querySelectorAll('.tc-list.dropping')) l.classList.remove('dropping')
+    })
+    return div
+  }
+
+  // 给一列挂落点。onDrop(drag, index) 由各面板自己决定「怎么改数据」
+  function bindCustList(listEl, onDrop) {
+    if (!listEl || listEl.dataset.custDrop === '1') return
+    listEl.dataset.custDrop = '1'
+    listEl.addEventListener('dragover', (e) => {
+      if (!custDrag) return                 // 外部文件拖进来不掺和
+      e.preventDefault()
+      e.dataTransfer.dropEffect = 'move'
+      listEl.classList.add('dropping')
+      custShowLine(listEl, e.clientY)
+    })
+    listEl.addEventListener('dragleave', (e) => {
+      if (listEl.contains(e.relatedTarget)) return   // 在子元素之间移动不算离开
+      listEl.classList.remove('dropping')
+      custClearMarks()
+    })
+    listEl.addEventListener('drop', (e) => {
+      if (!custDrag) return
+      e.preventDefault()
+      const idx = custDropIndex(listEl, e.clientY)
+      listEl.classList.remove('dropping')
+      custClearMarks()
+      onDrop(custDrag, idx, listEl)
+    })
+  }
   // 四张自定义面板（工具栏 / 插件栏 / 扩展栏 / 书签栏）互斥：任意时刻最多开一张。
   // 挡板是「有面板开着」的伴生状态，统一由 openCustPanel / closeCustPanel 维护，
   // 调用方不再各自判断「另一张关没关」——那种写法每加一张面板都要改所有 close。
@@ -4301,14 +4375,7 @@
       }
     }
     div.appendChild(op)
-    div.addEventListener('dragstart', (e) => {
-      tcDragId = a.id
-      e.dataTransfer.setData('text/action-id', a.id)
-      e.dataTransfer.effectAllowed = 'move'
-      div.classList.add('dragging')
-    })
-    div.addEventListener('dragend', () => { tcDragId = null; div.classList.remove('dragging') })
-    return div
+    return custDraggable(div, a.id, pinned ? 'pinned' : 'avail')
   }
 
   function renderToolbarCust() {
@@ -4330,38 +4397,19 @@
     }
 
     // 落点：钉选列表（拖到某项前插入 / 拖到空处追加）
-    pinnedEl.addEventListener('dragover', (e) => { e.preventDefault(); pinnedEl.classList.add('dropping') })
-    pinnedEl.addEventListener('dragleave', () => pinnedEl.classList.remove('dropping'))
-    pinnedEl.addEventListener('drop', (e) => {
-      e.preventDefault(); pinnedEl.classList.remove('dropping')
-      const id = e.dataTransfer.getData('text/action-id') || tcDragId
-      if (!id) return
+    bindCustList(pinnedEl, (drag, idx) => {
       // 从「可添加」拖进来才会涨数量；钉选区内部重排不受上限影响
-      if (!pin.includes(id) && pinnedIds().length >= TB_ACTS) {
+      if (drag.from !== 'pinned' && pinnedIds().length >= TB_ACTS) {
         showToast('工具栏最多 ' + TB_ACTS + ' 个，先移除一个')
         return
       }
-      const cur = pinnedIds().filter(x => x !== id)
-      // 计算插入位置：按鼠标 Y 找最近的项（拖到某项上半 = 插它前面）
-      let insertAt = cur.length
-      const items = [...pinnedEl.children].filter(c => c.classList.contains('tc-item'))
-      for (let i = 0; i < items.length; i++) {
-        const r = items[i].getBoundingClientRect()
-        if (e.clientY < r.top + r.height / 2) { insertAt = i; break }
-      }
-      const final = cur.slice()
-      // 钉选区内互拖时，插入位置按拖动前的钉选顺序收敛
-      if (pin.includes(id)) insertAt = Math.max(0, Math.min(insertAt, cur.length))
-      final.splice(insertAt, 0, id)
-      setPinned(final)
+      const cur = pinnedIds().filter(x => x !== drag.id)
+      cur.splice(Math.max(0, Math.min(idx, cur.length)), 0, drag.id)
+      setPinned(cur)
     })
-    // 落点：可添加区（拖入 = 取消钉选）
-    availEl.addEventListener('dragover', (e) => { e.preventDefault(); availEl.classList.add('dropping') })
-    availEl.addEventListener('dragleave', () => availEl.classList.remove('dropping'))
-    availEl.addEventListener('drop', (e) => {
-      e.preventDefault(); availEl.classList.remove('dropping')
-      const id = e.dataTransfer.getData('text/action-id') || tcDragId
-      if (id) setPinned(pinnedIds().filter(x => x !== id))
+    // 落点：可添加区（从钉选区拖过来 = 取消钉选）
+    bindCustList(availEl, (drag) => {
+      if (drag.from === 'pinned') setPinned(pinnedIds().filter(x => x !== drag.id))
     })
   }
   {
@@ -4381,7 +4429,6 @@
   function closePlugbarCust() {
     closeCustPanel('plugbar-cust')
   }
-  let pcDragId = null
 
   function pcItem(p, pinned) {
     const div = document.createElement('div')
@@ -4403,14 +4450,7 @@
       renderPlugins(); renderPlugbarCust()
     }
     div.appendChild(op)
-    div.addEventListener('dragstart', (e) => {
-      pcDragId = p.id
-      e.dataTransfer.setData('text/plugin-id', p.id)
-      e.dataTransfer.effectAllowed = 'move'
-      div.classList.add('dragging')
-    })
-    div.addEventListener('dragend', () => { pcDragId = null; div.classList.remove('dragging') })
-    return div
+    return custDraggable(div, p.id, pinned ? 'pinned' : 'avail')
   }
 
   function renderPlugbarCust() {
@@ -4425,31 +4465,17 @@
     for (const p of avail) availEl.appendChild(pcItem(p, false))
 
     // 落点：钉选列表（拖到某项前插入 / 拖到空处追加）
-    pinnedEl.addEventListener('dragover', (e) => { e.preventDefault(); pinnedEl.classList.add('dropping') })
-    pinnedEl.addEventListener('dragleave', () => pinnedEl.classList.remove('dropping'))
-    pinnedEl.addEventListener('drop', (e) => {
-      e.preventDefault(); pinnedEl.classList.remove('dropping')
-      const id = e.dataTransfer.getData('text/plugin-id') || pcDragId
-      if (!id) return
-      const cur = pluginBarIds().filter(x => x !== id)
-      let insertAt = cur.length
-      const items = [...pinnedEl.children].filter(c => c.classList.contains('tc-item'))
-      for (let i = 0; i < items.length; i++) {
-        const r = items[i].getBoundingClientRect()
-        if (e.clientY < r.top + r.height / 2) { insertAt = i; break }
-      }
-      const final = cur.slice()
-      final.splice(Math.max(0, Math.min(insertAt, cur.length)), 0, id)
-      setPluginBar(final)
+    bindCustList(pinnedEl, (drag, idx) => {
+      const cur = pluginBarIds().filter(x => x !== drag.id)
+      cur.splice(Math.max(0, Math.min(idx, cur.length)), 0, drag.id)
+      setPluginBar(cur)
       renderPlugins(); renderPlugbarCust()
     })
-    // 落点：可添加区（拖入 = 移出插件栏）
-    availEl.addEventListener('dragover', (e) => { e.preventDefault(); availEl.classList.add('dropping') })
-    availEl.addEventListener('dragleave', () => availEl.classList.remove('dropping'))
-    availEl.addEventListener('drop', (e) => {
-      e.preventDefault(); availEl.classList.remove('dropping')
-      const id = e.dataTransfer.getData('text/plugin-id') || pcDragId
-      if (id) { setPluginBar(pluginBarIds().filter(x => x !== id)); renderPlugins(); renderPlugbarCust() }
+    // 落点：可添加区（从钉选区拖过来 = 移出插件栏）
+    bindCustList(availEl, (drag) => {
+      if (drag.from !== 'pinned') return
+      setPluginBar(pluginBarIds().filter(x => x !== drag.id))
+      renderPlugins(); renderPlugbarCust()
     })
   }
   {
@@ -4486,7 +4512,7 @@
     const meta = extMeta[id] || {}
     const name = meta.name || titles[id] || id
     const div = document.createElement('div')
-    div.className = 'tc-item static'
+    div.className = 'tc-item'
     const ico = document.createElement('span')
     ico.className = 'tc-ico'
     ico.innerHTML = icon('puzzle', 14)
@@ -4495,29 +4521,20 @@
     t.textContent = name
     t.title = name
     div.append(ico, t)
-    // mk 的第三个参数是「按钮内容」：ICONS 白名单里没有上下箭头，排序箭头直接用字形，
-    // 其余（＋/✕）仍走 icon()，两套都落在同一个按钮样式上。
-    const mk = (glyph, label, disabled, onclick, cls) => {
-      const b = document.createElement('button')
-      b.className = cls || 'tc-mv'
-      b.title = label
-      b.setAttribute('aria-label', label)
-      if (disabled) b.disabled = true
-      if (glyph === '↑' || glyph === '↓') b.textContent = glyph
-      else b.innerHTML = icon(glyph, 12)
-      if (!disabled) b.onclick = (e) => { e.stopPropagation(); onclick() }
-      return b
-    }
-    if (!hidden) {
-      div.appendChild(mk('↑', '上移', idx <= 0, () => { extMove(id, -1); renderExtbarCust() }))
-      div.appendChild(mk('↓', '下移', idx >= total - 1, () => { extMove(id, 1); renderExtbarCust() }))
-    }
-    div.appendChild(mk(hidden ? 'plus' : 'x', hidden ? '显示到扩展栏' : '移到已隐藏', false, () => {
+    const x = document.createElement('button')
+    x.className = hidden ? 'tc-add' : 'tc-x'
+    const label = hidden ? '显示到扩展栏' : '移到已隐藏'
+    x.title = label
+    x.setAttribute('aria-label', label)
+    x.innerHTML = icon(hidden ? 'plus' : 'x', 12)
+    x.onclick = (e) => {
+      e.stopPropagation()
       extSetHidden(id, !hidden)
       renderExtbarCust()
       showToast(hidden ? '「' + name + '」已显示到扩展栏' : '「' + name + '」已从扩展栏移除 · 功能照常运行')
-    }, hidden ? 'tc-add' : 'tc-x'))
-    return div
+    }
+    div.appendChild(x)
+    return custDraggable(div, id, hidden ? 'hidden' : 'shown')
   }
   function renderExtbarCust() {
     const live = extLiveIds()
@@ -4534,6 +4551,22 @@
     else shown.forEach((id, i) => pinnedEl.appendChild(ecItem(id, i, shown.length, false)))
     if (!hidden.length) availEl.innerHTML = '<div class="tc-empty">没有隐藏的扩展</div>'
     else hidden.forEach((id) => availEl.appendChild(ecItem(id, 0, 0, true)))
+
+    // 拖动排序：结果直接写回 extOrder（= miniarc.ext.order），applyExtHidden 再转成 CSS order
+    bindCustList(pinnedEl, (drag, idx) => {
+      if (drag.from !== 'shown') return        // 只有「已显示」内部可排序；从隐藏区拖回来靠 ＋
+      const cur = extOrder.filter(id => id !== drag.id && live.includes(id))
+      const rest = cur.filter(id => !extIsHidden(id)).slice(0, idx)
+      const tail = cur.filter(id => !extIsHidden(id)).slice(idx)
+      const hid = cur.filter(id => extIsHidden(id))
+      extOrder = rest.concat([drag.id], tail, hid)
+      extOrderSave(); applyExtHidden(); renderExtbarCust()
+    })
+    bindCustList(availEl, (drag) => {
+      if (drag.from !== 'shown') return        // 从「已显示」拖到底下 = 隐藏它
+      extSetHidden(drag.id, true)
+      renderExtbarCust()
+    })
   }
   {
     const cust = document.getElementById('extbar-cust')
@@ -4572,7 +4605,7 @@
   function bcItem(entry) {
     const node = entry.node
     const div = document.createElement('div')
-    div.className = 'tc-item static'
+    div.className = 'tc-item'
     const ico = document.createElement('span')
     ico.className = 'tc-ico'
     const src = node.fav || ''
@@ -4604,7 +4637,7 @@
       showToast('「' + name + '」已从侧边栏移除')
     }
     div.appendChild(x)
-    return div
+    return custDraggable(div, node.id, 'pinned')
   }
   function renderPinsbarCust() {
     const el = document.getElementById('bc-pinned')
@@ -4617,6 +4650,17 @@
       return
     }
     for (const it of items) el.appendChild(bcItem(it))
+
+    // 拖动排序：把结果写成 id 数组存进 miniarc.pinsbar.order，
+    // BM.pinnedItems() 读它 —— 侧边栏和本面板因此永远同序。
+    bindCustList(el, (drag, idx) => {
+      const ids = items.map(x => x.node.id).filter(id => id !== drag.id)
+      ids.splice(Math.max(0, Math.min(idx, ids.length)), 0, drag.id)
+      try { localStorage.setItem('miniarc.pinsbar.order', JSON.stringify(ids)) } catch (_e) {}
+      renderPinsbarCust()
+      if (window.__olRefreshPins) window.__olRefreshPins()
+      else try { BM.notify && BM.notify() } catch (_e) {}
+    })
   }
   {
     const cust = document.getElementById('pinsbar-cust')
@@ -4953,9 +4997,23 @@
       barItems() {
         return this.allUrls().filter(x => x.parent === tree.roots.bookmark_bar)
       },
-      /** 侧边栏快捷启动：钉住的条目，按钉住先后（date_added 升序会让老的最先出现，这里用插入序） */
+      /** 侧边栏快捷启动：钉住的条目。
+          顺序（2026-11-03）：先用 miniarc.pinsbar.order 里登记的下标，没登记过的
+          （新钉的、从别处导入的）按取到的先后追加到队尾。
+          排序放在这里而不是 UI 层，是因为侧边栏（插件画的）和自定义面板（壳层画的）
+          读的是同一个方法 —— 只在面板里排，侧边栏不会跟着动。 */
       pinnedItems() {
-        return this.allUrls().filter(x => x.node.pinned)
+        const list = this.allUrls().filter(x => x.node.pinned)
+        if (list.length < 2) return list
+        let order = []
+        try { order = JSON.parse(localStorage.getItem('miniarc.pinsbar.order') || '[]') } catch (_e) { order = [] }
+        if (!Array.isArray(order) || !order.length) return list
+        const rank = new Map()
+        order.forEach((id, i) => { if (!rank.has(id)) rank.set(id, i) })
+        const known = [], rest = []
+        for (const x of list) (rank.has(x.node.id) ? known : rest).push(x)
+        known.sort((a, b) => rank.get(a.node.id) - rank.get(b.node.id))
+        return known.concat(rest)          // 未登记的保持原有插入序，排在有顺序的后面
       },
       merge(src) {
         const n = Array.isArray(src) ? (() => {             // 老版本导入工具给的扁平数组

@@ -1800,7 +1800,12 @@
         open: openBar, toggle: toggleBar,
         setPinned: (v) => { barPinned = !!v; localStorage.setItem(BAR_PIN_KEY, barPinned ? '1' : '0'); if (barOpen) openBar() },
       }
+      // 侧边栏排序（2026-11-03）：顺序存在壳层的 miniarc.pinsbar.order 里，由 BM.pinnedItems()
+      // 读 —— 但那个 key 变了不会触发 BM.subscribe（书签树本身没动），所以壳层排完序要喊一声，
+      // 这里只负责按新顺序把格子重画一遍。
+      window.__olRefreshPins = () => { try { refreshPins() } catch (_e) {} }
       h.onDispose(() => {
+        if (window.__olRefreshPins) window.__olRefreshPins = null
         if (window.OpenLoom) window.OpenLoom._bar = null
         closeBar(); if (barEl) barEl.remove(); barEl = null
         document.removeEventListener('keydown', mgrKeydown)

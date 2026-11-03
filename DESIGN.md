@@ -2738,10 +2738,37 @@ custPanelOpen(id) / custAnyOpen() / openCustPanel(id) / closeCustPanel(id)
 **挡板收起必须一次摘掉全部四张再 `closePanelScrim()`** —— 逐张调 close 的话，
 最后一张的 close 里「另一张没开才收挡板」的判断仍为真，挡板会留在屏上。
 
-排序一律用 ↑/↓ 按钮（`.tc-mv`），不做拖拽：拖拽要处理落点命中、滚动跟随、
-与 `panelScrim` 的 mousedown 抢事件，收益不抵复杂度。
+排序一律用拖动（2026-11-03 起），四张面板共用同一套拖拽机制。
 
-### 扩展排序（`miniarc.ext.order`）
+> 历史：一开始只有工具栏和插件栏能做拖拽，扩展栏与书签栏用的是 ↑/↓ 按钮（`.tc-mv`），
+> 理由是「扩展按钮在 shadow DOM 里，跨边界算落点太麻烦」。后来发现**面板里的条目是
+> 壳层自己画的普通 div，与 shadow DOM 无关** —— 拖拽完全可行，只是结果要写回
+> `miniarc.ext.order`，再由 `applyExtHidden()` 转成 CSS `order` 交给组件。四张面板
+> 因此统一成拖动，`.tc-mv` 与 `.tc-item.static` 一并删掉。
+
+### 共用的拖拽机制（`custDraggable` / `bindCustList`）
+
+```js
+custDrag = { id, from, el }        // from 区分 'pinned' / 'avail' / 'shown' / 'hidden'
+custDraggable(div, id, from)       // 给一条挂 dragstart/dragend
+bindCustList(listEl, onDrop)       // 给一列挂 dragover/dragleave/drop，每列只绑一次
+custDropIndex(listEl, clientY)     // 指针 Y → 插入下标
+custShowLine(listEl, clientY)      // 插一条 2px 蓝线提示落点
+```
+
+三个关键点：
+
+1. **`bindCustList` 用 `listEl.dataset.custDrop === '1'` 去重**。早先工具栏和插件栏
+   各自在 `render` 里 `addEventListener('drop')`，而 `render` 会被反复调用（移一项、
+   恢复默认、插件热载入都触发），监听器于是成倍累积，一次 drop 跑 N 遍。实测反复开合
+   面板 3 次后仍然只触发 1 次（`setPinnedCalls` 从 2 次调用各记 1 次，不是 2 的幂）。
+
+2. **`custDropIndex` 要排除被拖的那一条自身**，否则在它下面插入时会多算一位。
+
+3. **`from` 是必需的**：同一个 id 在「钉选区」和「可添加区」语义完全相反 ——
+   面板不知道它从哪来，就无法判断这次 drop 是「排序」还是「移除」。
+
+### 扩展开关：排序结果怎么落到 shadow DOM
 
 `browser-action-list` 是第三方组件，shadow DOM 里的按钮顺序 = 扩展加载顺序，
 组件本身不提供排序。壳层不改 DOM，只在每次 `applyExtHidden()` 时落 CSS `order`：
@@ -2751,7 +2778,32 @@ b.style.order = String(idx < 0 ? 9000 : idx)   // 未列入的排最后，保持
 ```
 
 用大偏移 `9000` 而不是删节点/重排：组件随时可能重绘，删它依赖的节点会出问题。
-实测下移后 x 从 16 变 56（真换了位置），复位后回到 16。
+实测拖动第 1 条到第 3 位后，shadow DOM 里按 `order` 排序的 id 列表与 `extOrder` 完全一致。
+
+### 书签排序：为什么放在 `BM.pinnedItems()` 而不是 UI 层
+
+侧边栏那格是**书签插件**画的（`refreshPins()` 直接改 `slot.innerHTML`），
+自定义面板是**壳层**画的。只在面板里排，侧边栏不会跟着动。所以顺序必须落到
+数据读取这一层：
+
+```js
+miniarc.pinsbar.order = [id, id, ...]          // 有序 id 数组
+pinnedItems() {
+  known = 有下标的，按 order 排
+  rest  = 没下标的（新钉的、导入的），保持原插入序，接在后面
+}
+```
+
+配套两件事：
+
+- 排序写的是 localStorage 的 key，**书签树没动，`BM.subscribe` 不会触发**。
+  所以壳层排完要主动喊一声，插件侧挂 `window.__olRefreshPins`（与 `window.__olTheme`
+  同一套先例：`registry.js` 的 `makeCtx` 是逐键白名单转发，宿主新加的 ctx 键到不了插件）。
+- `miniarc.pinsbar.order` 为空/不存在时**不排序**，走原来的插入序 —— 老用户升级后
+  顺序不变。
+
+实测：把第 1 条拖到第 2 位 → 面板 `[49,48]`、`BM.pinnedItems()` `[49,48]`、
+侧边栏 DOM `['知乎…','微博…']` 三处同步。
 
 ### 「新图标默认追加到末尾」怎么判（`miniarc.pluginbar.known`）
 
