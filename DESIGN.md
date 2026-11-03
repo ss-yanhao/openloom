@@ -2663,7 +2663,7 @@ onContextMenu(event) {
 
 | 条目 | 条件 | 行为 |
 |---|---|---|
-| 扩展名（灰标题） | 总是 | 不可点，`umHead()` |
+| 扩展名（标题行） | 总是 | 不可点，`{title, chip, meta:'扩展'}`（2026-11-03 起与插件/书签共用 `umTitle()`） |
 | 打开弹窗 | 扩展有 `action.default_popup` | 等价左键 |
 | 选项… | 扩展有 `options_page` / `options_ui.page` | 新标签打开 `chrome-extension://<id>/<page>` |
 | 从扩展栏移除 / 在扩展栏显示 | 总是 | **只改显示**，不卸载 |
@@ -2682,6 +2682,33 @@ onContextMenu(event) {
 
 设置页里同一状态用**一个图钉图标**表示（亮=固定，灰=移除），不是第二个 switch ——
 一行里两个开关并排，读不清谁管什么。
+
+### 4. 侧边栏三段（扩展 / 插件 / 书签）的菜单是同一套（2026-11-03 统一）
+
+在此之前三套菜单各写各的：扩展有灰标题行 `umHead()` + 线性图标，插件**没有标题**
+却给每条动作塞一个同样的插件 chip（同一个图标竖着重复三次），书签**既没标题也没图标**。
+
+现在统一成同一形态：**标题行 / sep / 动作… / sep / 管理入口**。
+
+- `openUMenu` 的条目 schema 新增 `{ title, chip, icon, meta }`，由 `umTitle()` 渲染
+  （`.um-title` = 18px 图标位 + `.t-name` + 弱色 `.t-meta`）。
+  **标题后那条 sep 由 `openUMenu` 自动补**，三个调用方不用各记一遍；末尾不补，
+  否则菜单以分隔线收尾像还有一条被裁掉。
+- 图标只出现在标题行一次，动作一律用 `ICONS` 的线性图标，不重复 chip。
+- `ICONS` 里没有 pencil，书签「重命名」用 `sliders`（语义是「调整这一条」）。
+  `ICONS` 是白名单，调用方不能随手写不存在的键名。
+
+| 段 | 标题 | 动作 | 末尾管理入口 |
+|---|---|---|---|
+| 扩展 | `umChip(puzzle)` + `meta:'扩展'` | puzzle / sliders / pin | 管理扩展…（settings） |
+| 插件 | `umChip(p)` + `meta:'插件'` | sliders / pin | 自定义插件栏…（grid） |
+| 书签 | 站点图标 + `meta:域名` | external / copy / pin / sliders / folder / trash | 书签管理页…（bookmark） |
+
+两段的**空槽位右键也统一成单项菜单**（原插件栏是直接弹定制面板）：
+扩展 →「管理扩展…」，插件 →「自定义插件栏…」。
+
+`.t-name` 必须带 `min-width:0`：flex 项默认按 min-content 撑开，`nowrap` 文字的
+min-content 就是整行宽度，缺了它长扩展名会把整个菜单顶宽。
 
 ## 二、菜单「点别处关闭」：需要一块挡板
 

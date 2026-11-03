@@ -327,11 +327,22 @@
   .u-menu button:disabled:hover { background: none; }
   /* 网页右键菜单的次级信息（「搜索 “xxx”」里的引号内容）用弱色，不抢主语 */
   .u-menu .pm-dim { color: var(--ol-text-tertiary); }
-  /* 菜单标题行：扩展名这类「说明是谁」的行，不可点、不悬停 */
-  .u-menu .um-head {
-    padding: 4px 9px 5px; font-size: 11px; color: var(--ol-text-tertiary);
-    max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  /* 菜单标题行（扩展 / 插件 / 书签三段共用的形态）：行首 18px 图标位 + 名称 + 弱色副标题。
+     不可点、不悬停——它不是 button，也就进不了 Tab 序。
+     行首复用 .pm-chip / .pm-ico，才能和下面动作条目的图标严格左对齐；
+     以前只有扩展有标题，插件和书签的菜单第一行就是动作，视觉上没有「主语」。 */
+  .u-menu .um-title {
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 9px 6px; max-width: 240px;
   }
+  /* min-width:0 是省略号生效的前提：flex 项默认为 min-content 宽，
+     而 nowrap 文字的 min-content 就是整行宽度——缺了它，长名字会把菜单整个顶宽 */
+  .u-menu .um-title .t-name {
+    font-size: 13px; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  /* 副标题不参与收缩：名字长到要省略时，仍要看得见这是「插件」还是「扩展」 */
+  .u-menu .um-title .t-meta { font-size: 11px; color: var(--ol-text-tertiary); flex-shrink: 0; }
   /* 菜单挡板：透明、只负责「点别处关闭」。压低一层，绝不能盖住菜单本身 */
   .um-scrim { position: fixed; inset: 0; z-index: calc(var(--z-modal) + 9); display: none; }
   .um-scrim.open { display: block; }
@@ -2259,13 +2270,6 @@
   for (const ev of ['mousedown', 'contextmenu']) {
     umScrim.addEventListener(ev, (e) => { e.preventDefault(); closeUMenu() })
   }
-  // 菜单标题行（扩展名这类「只说明是谁」的行）：不可点、弱色，对齐 Chrome 原生菜单的灰标题
-  function umHead(text) {
-    const d = document.createElement('div')
-    d.className = 'um-head'
-    d.textContent = text
-    return d
-  }
   function umChip(p) {
     const chip = document.createElement('span')
     chip.className = 'pm-chip'
@@ -2273,13 +2277,46 @@
     chip.innerHTML = pluginIconHTML(p, 18)
     return chip
   }
-  // items: { chip, icon, label, danger, disabled, onclick } | { sep: true } | { custom: element }
+  // 标题行（三段菜单共用的「主语」行）：18px 图标位 + 名称 + 弱色副标题，不可点、不悬停。
+  // chip 优先（插件 / 站点有真实图标），否则退回 ICONS 的线性图标。
+  function umTitle(it) {
+    const d = document.createElement('div')
+    d.className = 'um-title'
+    if (it.chip) d.appendChild(it.chip)
+    else if (it.icon) {
+      const ic = document.createElement('span')
+      ic.className = 'pm-ico'
+      ic.innerHTML = icon(it.icon, 15)
+      d.appendChild(ic)
+    }
+    const n = document.createElement('span')
+    n.className = 't-name'
+    n.textContent = it.title
+    d.appendChild(n)
+    if (it.meta) {
+      const m = document.createElement('span')
+      m.className = 't-meta'
+      m.textContent = it.meta
+      d.appendChild(m)
+    }
+    return d
+  }
+  // items: { title, chip, icon, meta } | { chip, icon, label, danger, disabled, onclick } | { sep: true } | { custom: element }
   // icon = ICONS 里的线性图标名（网页右键菜单用）；chip = 插件图标位（插件栏用），二者只取其一
   function openUMenu(items, x, y) {
     uMenu.innerHTML = ''
-    for (const it of items) {
+    for (let idx = 0; idx < items.length; idx++) {
+      const it = items[idx]
       if (it.sep) { uMenu.appendChild(Object.assign(document.createElement('div'), { className: 'pm-sep' })); continue }
       if (it.custom) { uMenu.appendChild(it.custom); continue }
+      if (it.title) {
+        uMenu.appendChild(umTitle(it))
+        // 标题与动作之间必然要有分隔线，交给这里补：三个调用方各记一遍迟早漏一个。
+        // 末尾不再补——菜单最后一条是分隔线的话，看着像还有个被裁掉的条目。
+        const next = items[idx + 1]
+        if (next && !next.sep) uMenu.appendChild(Object.assign(document.createElement('div'), { className: 'pm-sep' }))
+        continue
+      }
       const b = document.createElement('button')
       if (it.chip) b.appendChild(it.chip)
       else if (it.icon) {
@@ -2479,9 +2516,9 @@
       const name = btn.title || (extMeta[id] && extMeta[id].name) || id || '扩展'
       const hidden = extIsHidden(id)
       const build = (meta) => {
+        // 标题行自带分隔线（见 openUMenu），调用方不再手写 sep
         const items = [
-          { custom: umHead(ctxTrunc(name, 20)) },
-          { sep: true },
+          { title: name, chip: umChip({ icon: 'puzzle', color: '#86868b' }), meta: '扩展' },
         ]
         // 有 popup = 左键能开出一个面板；有 options = 扩展自己的设置页
         if (meta && meta.popup) {
@@ -2494,7 +2531,8 @@
             onclick: () => { createTab(extPageUrl(id, page)); },
           })
         }
-        if (items.length > 2) items.push({ sep: true })
+        // 上面真有动作时才分组；只有一个标题 + 固定的扩展不该多一条线
+        if (items.length > 1) items.push({ sep: true })
         // 固定 / 取消固定：只动侧边栏显示，不动扩展本身（Chrome 的 pin/unpin 同义）
         items.push({
           icon: 'pin',
@@ -2527,14 +2565,18 @@
     const pid = btn && btn.dataset.pluginId
     const p = pid && window.OpenLoom && OpenLoom.get(pid)
     if (!p) {
-      // 空槽位 / 网格空白处：右键 = 定制插件栏（对齐工具栏「右键 = customize」语义）
-      openPlugbarCust()
+      // 空槽位 / 网格空白处：右键先出单项菜单，和扩展栏空槽一致。
+      // 以前这里直接弹定制面板 —— 同一排图标，空白处右键一个开菜单一个开面板，手感对不上。
+      openUMenu([{ icon: 'grid', label: '自定义插件栏…', onclick: () => openPlugbarCust() }], e.clientX, e.clientY)
       return
     }
     const items = []
+    // 标题行自带分隔线（见 openUMenu）；图标只在标题出现一次，
+    // 以前每条动作都塞一遍插件 chip，同一个图标竖着重复三次，看着像三个不同功能
+    items.push({ title: p.name, chip: umChip(p), meta: '插件' })
     // 插件设置：manifest 声明 settingsPage 就直达对应页，否则去「内置插件」管理页
     items.push({
-      chip: umChip(p), label: '插件设置…',
+      icon: 'sliders', label: '插件设置…',
       onclick: () => {
         if (p.settingsPage) gotoSettingsPage(p.settingsPage)
         else { gotoSettingsPage('plugins'); showToast('「' + p.name + '」没有独立设置页 · 轻量设置在自己的「⋯」菜单里') }
@@ -2542,7 +2584,7 @@
     })
     items.push({ sep: true })
     items.push({
-      chip: umChip(p), label: '从侧边栏移除',
+      icon: 'pin', label: '从侧边栏移除',
       onclick: () => {
         setPluginBar(pluginBarIds().filter(x => x !== p.id))
         renderPlugins()
@@ -2550,7 +2592,7 @@
       },
     })
     items.push({ sep: true })
-    items.push({ chip: umChip({ icon: 'sliders', color: '#86868b' }), label: '自定义插件栏…', onclick: () => openPlugbarCust() })
+    items.push({ icon: 'grid', label: '自定义插件栏…', onclick: () => openPlugbarCust() })
     openUMenu(items, e.clientX, e.clientY)
   })
 

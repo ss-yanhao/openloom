@@ -472,17 +472,39 @@
   //
   // `renameEl`：能就地改名的那块文字。瓦片/行有，侧边栏图标没有 → 那一项置灰，
   // 而不是给一个点了没反应的按钮。
+  // 标题行里的站点图标：复用壳层的 .pm-chip 尺寸（18×18），图片按 4px 圆角切。
+  // 用 iconSrc 而不是直接读 node.fav —— 16×16 的 fav 拉到 18px 再上 2x 屏会糊，
+  // iconSrc 已经优先返回壳层缓存的那张大图。
+  function titleChip(node) {
+    const src = iconSrc(node)
+    if (!src) return null
+    const chip = el('span', 'pm-chip')
+    chip.style.background = 'transparent'
+    const img = document.createElement('img')
+    img.src = src
+    img.style.cssText = 'width:18px;height:18px;border-radius:4px;display:block'
+    chip.appendChild(img)
+    return chip
+  }
   function nodeMenu(node, o) {
     const opts = o || {}
     const bm = ctx.bookmarks()
     const pinned = !!node.pinned
     const after = () => { refreshBar(); refreshPins(); rerenderAll() }
+    // 标题行说清「这是哪条书签」，副标题是域名 —— 同名书签（比如两个 GitHub 仓库）只能靠它区分。
+    // 站点图标拿不到时退回线性 bookmark 图标，行首不会留空。
+    const chip = titleChip(node)
+    const title = chip
+      ? { title: node.name || hostOf(node.url), chip, meta: hostOf(node.url) }
+      : { title: node.name || hostOf(node.url), icon: 'bookmark', meta: hostOf(node.url) }
 
     ctx.menu([
-      { label: '在新标签页打开', onclick: () => { ctx.openTab(node.url); opts.afterOpen && opts.afterOpen() } },
-      { label: '复制链接', onclick: () => { try { navigator.clipboard.writeText(node.url); ctx.notify('链接已复制') } catch (_e) {} } },
+      title,
+      { icon: 'external', label: '在新标签页打开', onclick: () => { ctx.openTab(node.url); opts.afterOpen && opts.afterOpen() } },
+      { icon: 'copy', label: '复制链接', onclick: () => { try { navigator.clipboard.writeText(node.url); ctx.notify('链接已复制') } catch (_e) {} } },
       { sep: true },
       {
+        icon: 'pin',
         label: pinned ? '从侧边栏移除' : '钉到侧边栏',
         onclick: () => {
           bm.setPinned(node.id, !pinned); bm.save()
@@ -491,13 +513,18 @@
         },
       },
       {
+        // ICONS 里没有 pencil；sliders 是「调整」语义，改名也算调整这一条书签，比剪贴板贴切
+        icon: 'sliders',
         label: '重命名',
         disabled: !opts.renameEl,
         onclick: () => { if (opts.renameEl) startInlineRename(node, opts.renameEl) },
       },
-      { label: '移动到…', onclick: () => openMoveMenu(node.id, opts.x, opts.y) },
+      { icon: 'folder', label: '移动到…', onclick: () => openMoveMenu(node.id, opts.x, opts.y) },
       { sep: true },
-      { label: '删除书签', danger: true, onclick: () => removeBookmark(node, bm) },
+      { icon: 'trash', label: '删除书签', danger: true, onclick: () => removeBookmark(node, bm) },
+      { sep: true },
+      // 管理入口放末尾：菜单里凡是「跳出当前上下文」的动作都收在最后，和扩展/插件两段一致
+      { icon: 'bookmark', label: '书签管理页…', onclick: () => openMgr() },
     ], opts.x || 0, opts.y || 0)
   }
 
