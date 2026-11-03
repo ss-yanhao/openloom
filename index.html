@@ -4308,15 +4308,26 @@
   // 为什么判据在 mousedown 而不是 click：Chromium 的 caret 定位本身是 mousedown 的默认
   // 行为，click 里调 select() 会被它覆盖掉；这里 preventDefault 掐掉默认行为，再自己
   // focus + select，选区才留得住。也不用 setTimeout —— 那样会先闪一格光标再跳成全选。
-  // 只在这一次 preventDefault：已聚焦后的按下完全不碰，拖拽选段、双击选词、三击选全
-  // 都还是浏览器原生那套，不会被我们的全选打断。
+  // 为什么双击的第二下还要额外塌一次选区：实测（sendInputEvent 打真实点击）发现
+  // Chromium 见到「当前已有整段选区」就不再把它解析成选词 —— 全选状态下单发一个
+  // detail=2 的按下，选区原样不动；而先把选区塌成光标，同一个序列就能正常选中
+  // 「example」。跟 preventDefault 无关（只 preventDefault 不 select 时选词照常），
+  // 全怪我们自己刚造出来的那段全选。所以靠 urlSelectArmed 记住「上一次按下是我全选的」，
+  // 紧跟而来的 detail=2 先塌掉它，把选词还给原生。
+  let urlSelectArmed = false
   urlbar.addEventListener('mousedown', (e) => {
-    if (e.button !== 0) return                        // 右键/中键不抢，原生菜单与粘贴照常
-    if (document.activeElement === urlbar) return     // 已在里面：交给原生，别再全选
-    if (e.detail > 1) return                          // 双击/三击的第二、三次按下走原生选词/选全
+    if (e.button !== 0) { urlSelectArmed = false; return }   // 右键/中键不抢，原生菜单与粘贴照常
+    if (e.detail === 2 && urlSelectArmed) {                  // 全选后紧跟的双击：塌掉选区，让原生选词
+      urlSelectArmed = false
+      urlbar.setSelectionRange(0, 0)
+      return
+    }
+    if (document.activeElement === urlbar) { urlSelectArmed = false; return }  // 已在里面：交给原生
+    if (e.detail > 1) return                                 // 三击的第三下等情形走原生选全
     e.preventDefault()
     urlbar.focus()
     urlbar.select()
+    urlSelectArmed = true                                    // 记下这次全选，等可能紧跟的双击来塌
   })
 
   // 新标签页按钮（上次工具栏重写时误删，补回）
