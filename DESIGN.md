@@ -2752,15 +2752,22 @@ Esc 链里原本**只有 `toolbar-cust`**、漏了 `plugbar-cust`。
 此前点进地址栏只落一个光标位，想把整条 URL 重输一遍得再按 ⌘A。
 
 ```js
+let urlSelectArmed = false
 urlbar.addEventListener('mousedown', (e) => {
-  if (e.button !== 0) return                      // 右键/中键不抢
-  if (document.activeElement === urlbar) return   // 已在里面：交给原生
-  if (e.detail > 1) return                        // 双击/三击走原生选词/选全
+  if (e.button !== 0) { urlSelectArmed = false; return }   // 右键/中键不抢
+  if (e.detail === 2 && urlSelectArmed) {                  // 全选后紧跟的双击：塌掉选区
+    urlSelectArmed = false
+    urlbar.setSelectionRange(0, 0)
+    return
+  }
+  if (document.activeElement === urlbar) { urlSelectArmed = false; return }  // 已在里面
+  if (e.detail > 1) return                                 // 三击的第三下
   e.preventDefault(); urlbar.focus(); urlbar.select()
+  urlSelectArmed = true
 })
 ```
 
-三个判断都不是防守性冗余，各自对应一种会立刻被用户察觉的退化：
+四个判断都不是防守性冗余，各自对应一种会立刻被用户察觉的退化：
 
 - **判据必须在 `mousedown`**，不能是 `click`。Chromium 的 caret 定位本身是 `mousedown`
   的默认行为，在 `click` 里调 `select()` 会被它覆盖掉；`preventDefault()` 掐掉默认行为
@@ -2768,7 +2775,31 @@ urlbar.addEventListener('mousedown', (e) => {
   光标再跳成全选。
 - **已聚焦时完全不管**。否则用户想选中 URL 里某一段去复制或替换，一按下就被全选毁掉。
   这条和上一条是同一枚硬币：功能要的只是「进入」那一刻。
-- **`e.detail > 1` 放行**。双击选词、三击选全还是浏览器原生那套。
+- **`e.detail > 1` 放行**。三击的第二、三下走原生选全。
+- **`urlSelectArmed` 那一支是补丁，补的是「进入后立刻双击选词」。**
+
+### 为什么需要 urlSelectArmed
+
+只写前三条时，从别处双击进入会**选不到词**：双击后选区停在整条（0..33），
+而不是点击处那个词。控制实验（`sendInputEvent` 真受信输入，逐个变量拆开）：
+
+| 变体 | 快速双击的结果 |
+|---|---|
+| 完全无监听（原生基线） | 选中 `example` 8..15 |
+| `preventDefault + focus + select` | 仍是整条全选 —— **坏** |
+| `preventDefault + focus`（不 select） | 选中 `example` —— 正常 |
+| 已整段全选时单发 `detail=2` 的按下 | 选区原样不动 |
+| 全选后先塌成光标，再 `detail=2` | 选中 `example` —— 正常 |
+
+结论：**锅不在 `preventDefault`**（第三行证明它单独无害），而在我们自己刚造出来的那段
+全选 —— Chromium 见到「当前已有整段选区」就不再把它解析成选词。所以记一个
+`urlSelectArmed`，紧跟而来的 `detail=2` 先把选区塌掉，把选词还给原生。
+
+同理，`button !== 0` 与「已聚焦」两支都要 `urlSelectArmed = false`：标志描述的是
+「上一次按下造成了全选」这一件事，别的路径进来必须清掉，否则会误塌用户的选区。
+
+（注：合成事件 `dispatchEvent` 测不出这个坑 —— 它不走原生 caret 逻辑。要复现必须用
+`sendInputEvent` 打真受信输入。）
 
 ## 三、页内查找（⌘F）：三个坑，一个都不能少
 
