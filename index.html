@@ -2481,7 +2481,7 @@
           const page = String(meta.options).replace(/^\//, '')
           items.push({
             icon: 'sliders', label: '选项…',
-            onclick: () => { createTab('chrome-extension://' + id + '/' + page); },
+            onclick: () => { createTab(extPageUrl(id, page)); },
           })
         }
         if (items.length > 2) items.push({ sep: true })
@@ -3446,7 +3446,31 @@
   // 那些页面是本地 UI，不做网页手势是合理取舍。
   const WEB_PRELOAD = new URL('web-preload.js', location.href).href
 
+  // 扩展自己的 popup / options 页被当成普通标签打开时，页面里的 isInTab() 会误判：
+  // e-c-e 的 chrome.extension.getViews 是桩（恒返回 []，源码里带 TODO），于是 Bitwarden
+  // 这类扩展认为「我不在标签页里」→ 退回弹窗尺寸（Bitwarden 直接把 body 内联写死 480px），
+  // 976px 宽的 webview 里就只剩左边一半，右侧被 body 的 overflow-x:hidden 裁掉。
+  // `?uilocation=tab` 是扩展自己认的语义参数（Bitwarden 源码里
+  // getRuntimeURL('popup/index.html') + '?uilocation=tab' 就是这么用的），让页面走「在标签页里」
+  // 的分支、不再锁宽度。已带 uilocation 的一律不动——那是扩展自己的意图（如 sidebar/sidepanel）。
+  function extPageUrl(id, page) {
+    const rel = String(page).replace(/^\//, '')
+    try {
+      const u = new URL('chrome-extension://' + id + '/' + rel)
+      if (!u.searchParams.has('uilocation')) u.searchParams.set('uilocation', 'tab')
+      return u.href
+    } catch (_e) {
+      return 'chrome-extension://' + id + '/' + rel
+    }
+  }
+
   function createTab(url = localStorage.getItem('miniarc.homepage') || 'https://www.bing.com', space = currentSpace, opts = {}) {
+    // 兜底：所有通往扩展页的路径（右键「选项…」、设置里「在网页中打开」、地址栏手打、插件 ctx.navigateTab）
+    // 都收口到 extPageUrl 的语义 —— 不锁弹窗尺寸，见 extPageUrl 注释
+    if (typeof url === 'string' && url.startsWith('chrome-extension://')) {
+      const m = url.match(/^chrome-extension:\/\/([^/]+)\/([\s\S]*)$/)
+      if (m) url = extPageUrl(m[1], m[2])
+    }
     tabSeq += 1
     const id = tabSeq
     const wv = document.createElement('webview')
@@ -3808,6 +3832,15 @@
   function navigate(inNewTab) {
     const v = urlbar.value.trim()
     if (!v) return
+    // 手动粘 chrome-extension:// 地址也走同一套：否则用户自己能开出「只有一半」的页面
+    const extM = v.match(/^chrome-extension:\/\/([^/]+)\/(.+)$/)
+    if (extM) {
+      const target = extPageUrl(extM[1], extM[2])
+      if (inNewTab || !activeId) createTab(target)
+      else activeWvOf(getTab(activeId)).loadURL(target)
+      urlbar.blur()
+      return
+    }
     const isUrl = /^https?:\/\//.test(v) || (v.includes('.') && !v.includes(' '))
     const target = isUrl
       ? (v.startsWith('http') ? v : 'https://' + v)
@@ -6178,7 +6211,7 @@
         const page = e.options || e.popup
         if (page) {
           row.appendChild(mkMiniBtn('在网页中打开', () => {
-            createTab('chrome-extension://' + e.id + '/' + String(page).replace(/^\//, ''))
+            createTab(extPageUrl(e.id, page))
             closeSettings()
           }, '用标签页打开该扩展的设置页或弹窗页'))
         }
@@ -7268,6 +7301,10 @@
       navigateTab: (id, url) => {
         const t = getTab(id)
         if (!t) return
+        if (typeof url === 'string' && url.startsWith('chrome-extension://')) {
+          const m = url.match(/^chrome-extension:\/\/([^/]+)\/([\s\S]*)$/)
+          if (m) url = extPageUrl(m[1], m[2])
+        }
         if (t.unloaded) { t.url = url; rebuildTab(t); return }
         try { t.wv.loadURL(url) } catch (_e) {}
       },

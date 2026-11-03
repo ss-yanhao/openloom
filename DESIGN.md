@@ -637,6 +637,7 @@ your Chrome data），用的是 Chromium 自带的 importer。OpenLoom 是 Elect
 | 端到端（CS 触发 → SW → scripting → 页面浮层） | `tools/probe-overlay`：`overlayMounted:true` | ✅ |
 | 扩展 SW 错误可观测 | 修复签名后 `[sw-error]` 真实输出，并用 `tools/verify-sw-log.js` 回归 | ✅（本次修好） |
 | 扩展弹出窗定位 | `browser-action-popup-created` 钳制 + `alignment="right"` | ✅（2026-11-03 修好） |
+| 扩展页在标签里打开不锁弹窗宽度 | `?uilocation=tab` + `extPageUrl()` 收口 | ✅（2026-11-03 修好） |
 | 扩展 SW 里 `browser.*` 完整度 | 仅 6 个键，缺 `contextMenus`/`storage`/`browserAction` | ⚠️ 见下 |
 
 **排查中修掉的两个真 bug（main.js）**
@@ -721,6 +722,48 @@ if (this.alignment?.includes("right")) x = winBounds.x + this.anchorRect.x;     
 | 窗口 1200×1000 贴底 | `624,305 bottom=905 < 1117` | ✅ |
 | 侧边栏收起 + 窗口贴右缘 | `528,488`（可用到窗口左缘） | ✅ |
 
+
+**扩展页被当成标签打开时只显示一半（2026-11-03 修好）**
+
+症状：点扩展图标 → 右键「选项…」或设置里「在网页中打开」→ 打开 Bitwarden 的 `popup/index.html`，
+页面只占左边 480px，右侧一半空白，卡片、按钮、说明文字全被裁掉。
+
+根因三层，一层都不能少：
+1. Bitwarden 的 `popup/main.js` 里 `Hc.setStyle()` 判定 `Kc.inPopup(window) && !Kc.isInTab()`
+   → `document.body.style.width = '480px'`（内联写死，`overflow-x:hidden`）。
+2. `isInTab()` 的实现是 `jc.getExtensionViews({tabId, type:'tab'}).length > 0`，而
+   `getExtensionViews` 直接转 `chrome.extension.getViews`。
+3. e-c-e 的 `chrome.extension.getViews` 是**桩**：`dist/chrome-extension-api.preload.js:360`
+   写着 `// TODO: Add native implementation` + `getViews: () => []`。于是 `isInTab()` **恒 false**，
+   扩展永远认为自己在弹窗里。
+
+修法：打开扩展页时统一附加 `?uilocation=tab`（扩展自己认的语义参数，Bitwarden 源码里
+`getRuntimeURL('popup/index.html') + '?uilocation=tab'` 就是这么用的），让它走「在标签页里」的
+分支、不再锁宽度。收口在 `index.html` 的 `extPageUrl(id, page)`，四条入口全部改走它：
+
+| 入口 | 位置 |
+|---|---|
+| `createTab()` 兜底（覆盖插件 `ctx.navigateTab` 等所有调用方） | `createTab` 开头 |
+| 右键菜单「选项…」 | `mountExtActions` 内 |
+| 设置页「在网页中打开」 | `renderChromeExtSection` → `extRow` |
+| 地址栏手打 `chrome-extension://…` | `navigate()` |
+
+已带 `uilocation` 的一律不覆盖——那是扩展自己的意图（`sidebar` / `sidepanel` 等）。
+
+实测（976×800 的 webview）：
+
+| 扩展 | 页面 | `body` 宽度 | 结论 |
+|---|---|---|---|
+| Bitwarden | `popup/index.html` | 976（修复前 480 + 内联 `style`） | ✅ 满宽渲染 |
+| Eagle | `popup/popup.html` | 270（它自己的设计宽度） | ✅ 不受影响 |
+| 秀米 | `views/popup.html` | 940 | ✅ |
+| Video Speed | `ui/options/options.html` | 688 | ✅ |
+| I-don't-care-cookies | `data/menu/index.html` | 976 | ✅ |
+| I-don't-care-cookies | `data/options.html` | 976 | ✅ |
+
+注：`chrome.extension.getViews` 的正确实现仍缺（e-c-e 上游 TODO）。本修法只是让扩展**别误判**，
+并没有真的实现 `getViews`。真做要能枚举「某标签上的扩展视图」，Electron 侧没有直接对应 API，
+需要壳层自己维护 webview ↔ tab 映射后回灌——记在这里，暂不做。
 
 **Bitwarden 专项结论**：OpenLoom 侧链路正常，但 Bitwarden 的 autofill 要求账号
 处于 **Unlocked** 状态。未登录时 `startMonitoringFrame` 直接
