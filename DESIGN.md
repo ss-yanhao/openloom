@@ -373,6 +373,7 @@ v3 把控制面直接暴露成 **标准 MCP server**：宿主只认工具名和 
 | 小窗关闭后 | 侧边栏「小窗看过」留最近 6 条（URL+标题，localStorage 持久化），点击重开、可单条移除 | `little-report` 回报 → `closed` 时发 `little-closed` → 主窗 `renderLittleTraces` | 关掉小窗，侧边栏出现记录，点击能在新标签打开 |
 | 网页内 `target=_blank` / `window.open` | 主窗新标签（小窗内则原地打开） | `setWindowOpenHandler` → `open-url-in-new-tab` | 不弹新 OS 窗口 |
 | 地址栏输入回车 | 当前页跳转（分栏时作用于聚焦栏） | `navigate()` → `activeWvOf(activeTab)` | 搜索词走必应 |
+| 点进地址栏 | **整条全选**（直接打字即替换） | `urlbar` 的 `mousedown` → `preventDefault` + `focus()` + `select()` | 从别处点进来一次全选；已聚焦后再点不回全选 |
 | 地址栏 ⌘/Ctrl + 回车 | **新标签**（主动探索） | `navigate(inNewTab)` | 不覆盖当前页 |
 | 命令面板回车 / 书签 | **新标签** | `palEnter` / execItem | 同上 |
 | ⌘T / 中键 / 新标签页按钮 | 新标签 | createTab | — |
@@ -2718,6 +2719,56 @@ min-content 就是整行宽度，缺了它长扩展名会把整个菜单顶宽�
 修法：`.um-scrim`（`position:fixed; inset:0`，透明，z 比菜单低一层）。
 菜单打开时显示，`mousedown` / `contextmenu` 都收起。副作用是点击不穿透 ——
 这正好也是 Chrome 的行为（点菜单外面只关菜单，不触发下面的东西）。
+
+### 挡板要两张，不是一张
+
+定制面板 `#toolbar-cust` / `#plugbar-cust`（工具栏与插件栏的拖拽定制）走的是
+另一套开关（`classList.add('open')`），原来只靠 `document.addEventListener('mousedown')`
+判断「点在外面」—— 同样的盲区，面板开着时点网页关不掉。
+
+再用一张 `.panel-scrim`，`z-index: calc(var(--z-menu) - 1)` = 699：
+
+| 层级 | 值 | 谁 |
+|---|---|---|
+| `--z-modal` | 800 | 设置 / 恢复界面 |
+| `.um-scrim` | 809（`--z-modal + 9`） | 右键菜单挡板 |
+| `.u-menu` | 810（`--z-modal + 10`） | 右键菜单本体 |
+| `--z-menu` | 700 | 定制面板本体 |
+| `.panel-scrim` | 699 | 定制面板挡板 |
+| `--z-sidebar` | 500 | 侧边栏 |
+
+**为什么不复用 `.um-scrim`**：右键菜单可能从定制面板里弹出来（插件栏「自定义插件栏…」
+就是从菜单点开的），退出时只关自己那张挡板 —— 共用一块 div 会把对方的 `open` 一起摘掉。
+所以两张挡板，两套生命周期。
+
+挡板是「面板开着」的**伴生状态**，由 `openXxxCust()` / `closeXxxCust()` 自己管，
+不交给调用方分别记；`close` 时还要判「另一张是否还开着」才真收，否则互斥切面板会闪一下。
+
+顺带修掉两处不对称：两张面板原本**没有互斥**（连开会在左上角叠成一摞），
+Esc 链里原本**只有 `toolbar-cust`**、漏了 `plugbar-cust`。
+
+## 二·五、地址栏点进即全选
+
+此前点进地址栏只落一个光标位，想把整条 URL 重输一遍得再按 ⌘A。
+
+```js
+urlbar.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return                      // 右键/中键不抢
+  if (document.activeElement === urlbar) return   // 已在里面：交给原生
+  if (e.detail > 1) return                        // 双击/三击走原生选词/选全
+  e.preventDefault(); urlbar.focus(); urlbar.select()
+})
+```
+
+三个判断都不是防守性冗余，各自对应一种会立刻被用户察觉的退化：
+
+- **判据必须在 `mousedown`**，不能是 `click`。Chromium 的 caret 定位本身是 `mousedown`
+  的默认行为，在 `click` 里调 `select()` 会被它覆盖掉；`preventDefault()` 掐掉默认行为
+  之后再自己 `focus + select`，选区才留得住。也不用 `setTimeout` —— 那样会先闪一格
+  光标再跳成全选。
+- **已聚焦时完全不管**。否则用户想选中 URL 里某一段去复制或替换，一按下就被全选毁掉。
+  这条和上一条是同一枚硬币：功能要的只是「进入」那一刻。
+- **`e.detail > 1` 放行**。双击选词、三击选全还是浏览器原生那套。
 
 ## 三、页内查找（⌘F）：三个坑，一个都不能少
 
