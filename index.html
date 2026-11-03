@@ -2197,6 +2197,11 @@
     if (!extListEl) {
       extListEl = document.createElement('browser-action-list')
       extListEl.setAttribute('tab', '-1')
+      // 弹窗定位：e-c-e 默认把弹窗**右边缘**对齐图标右边缘，而我们的图标在左侧边栏里
+      // （Bitwarden 弹窗宽 480，算出 x=−121，整个跑到窗口左边外面，看起来像「点了没反应」）。
+      // alignment="right" 改成**左边缘**对齐图标左边缘，先把弹窗拉回窗口内；
+      // 屏幕四边的兜底钳制在 main.js 的 browser-action-popup-created 里做。
+      extListEl.setAttribute('alignment', 'right')
       row.appendChild(extListEl)
     }
     // shadow DOM 里的按钮是异步填进来的：分两次探，并把「隐藏」偏好重放一遍

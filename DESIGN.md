@@ -636,6 +636,7 @@ your Chrome data），用的是 Chromium 自带的 importer。OpenLoom 是 Elect
 | `chrome.tabs.sendMessage` + `frameId` | SW → CS 定向往返 | ✅ |
 | 端到端（CS 触发 → SW → scripting → 页面浮层） | `tools/probe-overlay`：`overlayMounted:true` | ✅ |
 | 扩展 SW 错误可观测 | 修复签名后 `[sw-error]` 真实输出，并用 `tools/verify-sw-log.js` 回归 | ✅（本次修好） |
+| 扩展弹出窗定位 | `browser-action-popup-created` 钳制 + `alignment="right"` | ✅（2026-11-03 修好） |
 | 扩展 SW 里 `browser.*` 完整度 | 仅 6 个键，缺 `contextMenus`/`storage`/`browserAction` | ⚠️ 见下 |
 
 **排查中修掉的两个真 bug（main.js）**
@@ -680,6 +681,46 @@ Electron 给扩展 SW 注入的 `browser` 只有六个键：`dom` / `extension` 
 ① 自己维护一份 `browser.*` 兼容层（需从零实现 contextMenus/storage 转发）；
 ② 加载扩展时检测 manifest 并改写其 SW 入口补垫片（侵入性强，暂不做）；
 ③ 接受现状并在兼容性列表里写明。当前选 ③。
+
+**扩展弹出窗跑到窗口外（2026-11-03 修好）**
+
+症状：点侧边栏里的扩展图标，界面毫无反应。实测 `GET /windows` 发现弹窗**确实开了**，
+只是 bounds 是 `{x:-121, y:270, width:480, height:600}` —— 整个窗口落在主窗口左边外面。
+
+成因在 e-c-e 的 `PopupView.updatePosition()`（`dist/cjs/index.js:250-275`），只有两种对齐、
+都不看屏幕边界：
+
+```js
+let x = winBounds.x + this.anchorRect.x + this.anchorRect.width - viewBounds.width;  // 默认：右边缘对齐图标右边缘
+if (this.alignment?.includes("right")) x = winBounds.x + this.anchorRect.x;          // 左边缘对齐图标左边缘
+```
+
+本项目的扩展图标在**左侧边栏**（`--sb-w: 224px`，图标中心 x≈56），Bitwarden 弹窗宽 480 →
+`271 + 56 + 32 − 480 = −121`。图标在左、公式默认右对齐，是结构性冲突，不是偶发。
+
+修法两层（单一层都不够）：
+1. **壳层**（`index.html` 的 `mountExtActions()`）：给 `<browser-action-list>` 加
+   `alignment="right"`，把对齐基准从「右边缘」换成「左边缘」。实测 x 从 −121 → 327，
+   回到屏内，但仍压在侧边栏上。
+2. **主进程**（`main.js` 的 `browser-action-popup-created`）：订阅 PopupView 的
+   `moved`/`resized`（它在 `setSize`/`updatePosition` 末尾各 emit 一次），按
+   `screen.getDisplayNearestPoint()` 的 workArea 做四边钳制，左界再取
+   「屏幕左缘」与「主窗口内容区左缘（= 侧边栏右缘）」的较大者。
+   - 必须用**弹窗中心所在那块屏**的 workArea，多屏时拿主屏顶会错。
+   - 边界冲突时（窗口比弹窗还窄）优先保证**不出屏幕**：遮住侧边栏只损失装饰，
+     跑出屏幕等于弹窗消失。
+   - 每次开弹窗重新量一次侧边栏右缘（收起态该值为 0，弹窗可贴到窗口左缘）。
+   - `setBounds` 会再次触发 `moved` → 死循环，用 `guard` 标志 + `setImmediate` 解锁。
+
+实测覆盖（1200×800 主窗，1728×1117 屏，workAreaTop=33）：
+| 场景 | 弹窗位置 | 判定 |
+|---|---|---|
+| 侧边栏展开，窗口 264,95 | `488,283` = 内容区左缘 | ✅ |
+| 5 个扩展任意一个 | 全部 `x=488` | ✅ |
+| 窗口移右下 700,500 | `752,505`，`right=1232 < 1728` | ✅ |
+| 窗口 1200×1000 贴底 | `624,305 bottom=905 < 1117` | ✅ |
+| 侧边栏收起 + 窗口贴右缘 | `528,488`（可用到窗口左缘） | ✅ |
+
 
 **Bitwarden 专项结论**：OpenLoom 侧链路正常，但 Bitwarden 的 autofill 要求账号
 处于 **Unlocked** 状态。未登录时 `startMonitoringFrame` 直接

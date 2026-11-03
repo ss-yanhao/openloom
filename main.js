@@ -2503,6 +2503,73 @@ app.whenReady().then(async () => {
       if (win) win.webContents.send('ext-close-tab', tab.id)
     },
   })
+
+  // ===== 扩展弹出窗（browser action popup）的边界钳制 =====
+  // 为什么需要：e-c-e 的 PopupView.updatePosition() 只有两种对齐，且都不看屏幕边界：
+  //   默认        x = winBounds.x + anchorRect.x + anchorRect.width - popupWidth  （右边缘对齐图标右边缘）
+  //   alignment="right"  x = winBounds.x + anchorRect.x                            （左边缘对齐图标左边缘）
+  // 本项目的扩展图标在**左侧边栏**里（--sb-w: 224px，图标中心 x≈56），而 Bitwarden 的
+  // 弹窗宽 480 —— 默认公式算出 x = 271 + 56 + 32 − 480 = −121，整个弹窗落在窗口左外面。
+  // 用户看到的症状就是「点了扩展没反应」：其实弹窗开了，只是看不见。
+  // 加 alignment="right" 能把 x 拉回窗口内（−121 → 327），但仍会压住侧边栏，
+  // 贴屏幕右缘/底部时也照样溢出。所以在这里统一按「显示器可用区 + 内容区左缘」钳制。
+  // 事件面：PopupView 是 EventEmitter，setSize/updatePosition 末尾会 emit 'moved'/'resized'。
+  let popupContentLeft = 0   // 内容区左缘（CSS px，相对窗口左上角）；侧边栏收起时为 0
+  const measureContentLeft = async () => {
+    if (!win || win.isDestroyed()) return 0
+    try {
+      popupContentLeft = await win.webContents.executeJavaScript(`(() => {
+        const sb = document.getElementById('sidebar')
+        const collapsed = document.body.classList.contains('sb-collapsed')
+        const peeking = document.body.classList.contains('sb-peek')
+        if (!sb || (collapsed && !peeking)) return 0
+        return Math.round(sb.getBoundingClientRect().right)
+      })()`)
+    } catch (_e) { popupContentLeft = 0 }
+    return popupContentLeft
+  }
+  // 返回 fix 供调用方在异步量完侧边栏后再补一次钳制
+  const clampPopupView = (popup) => {
+    if (!popup || typeof popup.on !== 'function') return null
+    let guard = false
+    const fix = () => {
+      const bw = popup.browserWindow
+      if (guard || !bw || bw.isDestroyed() || !win || win.isDestroyed()) return
+      const b = bw.getBounds()
+      const wb = win.getBounds()
+      const pad = 5
+      // 多屏时必须用「弹窗中心所在的那块屏」算可用区，不能拿主屏顶
+      const disp = screen.getDisplayNearestPoint({
+        x: b.x + Math.floor(b.width / 2),
+        y: b.y + Math.floor(b.height / 2),
+      })
+      const wa = disp.workArea
+      // 左界第一优先：不许出屏幕。第二优先：不压住侧边栏（内容区左缘）。
+      // 但窗口太窄、两条约束打架时（内容区左缘已近乎贴着屏幕右缘），
+      // 「看得见」比「不遮侧边栏」更重要 —— 遮住侧边栏只损失装饰，跑出屏幕等于弹窗消失。
+      const screenMinX = wa.x + pad
+      const maxX = wa.x + wa.width - b.width - pad
+      const wantMinX = wb.x + popupContentLeft
+      const minX = wantMinX > maxX ? screenMinX : Math.max(screenMinX, wantMinX)
+      const minY = Math.max(wa.y + pad, wb.y + pad)
+      const maxY = wa.y + wa.height - b.height - pad
+      const x = Math.floor(Math.min(Math.max(b.x, minX), Math.max(minX, maxX)))
+      const y = Math.floor(Math.min(Math.max(b.y, minY), Math.max(minY, maxY)))
+      if (x === b.x && y === b.y) return
+      guard = true
+      bw.setBounds({ ...b, x, y })
+      setImmediate(() => { guard = false })
+    }
+    popup.on('moved', fix)
+    popup.on('resized', fix)
+    return fix
+  }
+  extensions.on('browser-action-popup-created', (popup) => {
+    const fix = clampPopupView(popup)
+    // 每次开弹窗重新量一次：侧边栏可能是收起/呼出态，右缘基准不同。
+    // 量完再补钳一次，覆盖「首次定位时侧边栏还没量到」的情况。
+    measureContentLeft().then(() => { if (fix) fix() }).catch(() => {})
+  })
   // 向所有渲染进程（含 webview）注入 chrome.* API 预载脚本。
   // 【2026-11-03 修正】这里原本又手动 registerPreloadScript 了一遍，但
   // ElectronChromeExtensions 的构造函数内部 prependPreload() 已经用固定 id
