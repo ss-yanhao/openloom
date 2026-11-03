@@ -1510,6 +1510,12 @@
     display: none;
   }
   #toolbar-cust.open, #plugbar-cust.open { display: block; }
+  /* 定制面板的挡板：沿用 .um-scrim 的思路 —— <webview> 是独立进程，点它不会在壳层产生
+     mousedown，document 监听永远收不到，所以面板只能靠一层透明挡板接住「点别处」。
+     层级必须在面板(700)之下、侧边栏(500)与 webview 之上，699 正好卡这一档；
+     单独一张而不是复用 .um-scrim：右键菜单和定制面板生命周期独立，共用一个 div 会互相踩。 */
+  .panel-scrim { position: fixed; inset: 0; z-index: calc(var(--z-menu) - 1); display: none; }
+  .panel-scrim.open { display: block; }
   #toolbar-cust h4, #plugbar-cust h4 {
     display: flex; align-items: center; margin: 0 0 8px;
     font-size: 13px; font-weight: 600;
@@ -2269,6 +2275,21 @@
   }
   for (const ev of ['mousedown', 'contextmenu']) {
     umScrim.addEventListener(ev, (e) => { e.preventDefault(); closeUMenu() })
+  }
+  // 定制面板（工具栏 / 插件栏）的挡板：与 umScrim 分开建，生命周期各自独立 ——
+  // 两张面板互斥、同一时刻最多开一张，所以挡板可以共用一张，但绝不能和右键菜单共用
+  // （右键菜单可能从面板里弹出来，退出时只关自己那张，不会把面板的 open 一起摘掉）。
+  const panelScrim = document.createElement('div')
+  panelScrim.className = 'panel-scrim'
+  document.body.appendChild(panelScrim)
+  function openPanelScrim() { panelScrim.classList.add('open') }
+  function closePanelScrim() { panelScrim.classList.remove('open') }
+  for (const ev of ['mousedown', 'contextmenu']) {
+    panelScrim.addEventListener(ev, (e) => {
+      e.preventDefault()          // 挡板只负责「关掉」，不把这一下点击递给下面的网页
+      closeToolbarCust()
+      closePlugbarCust()
+    })
   }
   function umChip(p) {
     const chip = document.createElement('span')
@@ -4064,8 +4085,18 @@
 
   // —— 自定义浮层：拖入/拖出/排序/恢复默认 ——
   let tcDragId = null
-  function openToolbarCust() { renderToolbarCust(); document.getElementById('toolbar-cust').classList.add('open') }
-  function closeToolbarCust() { document.getElementById('toolbar-cust').classList.remove('open') }
+  // 两张面板互斥：开一张先把另一张关掉，否则从两个入口连着开会在左上角叠成一摞。
+  // 挡板跟着一起开关 —— 它是「面板开着」的伴生状态，不该由调用方分别记。
+  function openToolbarCust() {
+    closePlugbarCust()
+    renderToolbarCust()
+    document.getElementById('toolbar-cust').classList.add('open')
+    openPanelScrim()
+  }
+  function closeToolbarCust() {
+    document.getElementById('toolbar-cust').classList.remove('open')
+    if (!document.getElementById('plugbar-cust').classList.contains('open')) closePanelScrim()
+  }
 
   function tcItem(a, pinned, full) {
     const div = document.createElement('div')
@@ -4171,8 +4202,16 @@
   }
 
   // ===== 插件栏定制：与工具栏同款交互（拖拽增删排序），数据 = miniarc.pluginbar =====
-  function openPlugbarCust() { renderPlugbarCust(); document.getElementById('plugbar-cust').classList.add('open') }
-  function closePlugbarCust() { document.getElementById('plugbar-cust').classList.remove('open') }
+  function openPlugbarCust() {
+    closeToolbarCust()
+    renderPlugbarCust()
+    document.getElementById('plugbar-cust').classList.add('open')
+    openPanelScrim()
+  }
+  function closePlugbarCust() {
+    document.getElementById('plugbar-cust').classList.remove('open')
+    if (!document.getElementById('toolbar-cust').classList.contains('open')) closePanelScrim()
+  }
   let pcDragId = null
 
   function pcItem(p, pinned) {
@@ -4261,6 +4300,23 @@
 
   urlbar.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); navigate(e.metaKey || e.ctrlKey) }
+  })
+
+  // 点进地址栏默认全选（2026-11-03）：此前点进去只落一个光标位，想整条重输还得 ⌘A。
+  // 只处置「从别处点进来」的那一次按下 —— 已经聚焦在地址栏里再点，必须保留用户选中
+  // URL 里某一段去复制/替换的能力，否则这个功能会退化成干扰。
+  // 为什么判据在 mousedown 而不是 click：Chromium 的 caret 定位本身是 mousedown 的默认
+  // 行为，click 里调 select() 会被它覆盖掉；这里 preventDefault 掐掉默认行为，再自己
+  // focus + select，选区才留得住。也不用 setTimeout —— 那样会先闪一格光标再跳成全选。
+  // 只在这一次 preventDefault：已聚焦后的按下完全不碰，拖拽选段、双击选词、三击选全
+  // 都还是浏览器原生那套，不会被我们的全选打断。
+  urlbar.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return                        // 右键/中键不抢，原生菜单与粘贴照常
+    if (document.activeElement === urlbar) return     // 已在里面：交给原生，别再全选
+    if (e.detail > 1) return                          // 双击/三击的第二、三次按下走原生选词/选全
+    e.preventDefault()
+    urlbar.focus()
+    urlbar.select()
   })
 
   // 新标签页按钮（上次工具栏重写时误删，补回）
@@ -4913,8 +4969,11 @@
     if (findOpen) { closeFind(); return true }
     if (dlPanel.classList.contains('open')) { dlToggle(false); return true }
     if (settingsEl.classList.contains('open')) { closeSettings(); return true }
+    // 两张定制面板同级、互斥，Esc 收掉正开着的那张（漏了插件栏那半，它会留到下一次点击）
     const tc = document.getElementById('toolbar-cust')
     if (tc && tc.classList.contains('open')) { closeToolbarCust(); return true }
+    const pc = document.getElementById('plugbar-cust')
+    if (pc && pc.classList.contains('open')) { closePlugbarCust(); return true }
     if (pluginPanel.classList.contains('open')) { closePluginPanel(); return true }
     const bar = window.OpenLoom && OpenLoom._bar
     if (bar && bar.isOpen && bar.isOpen()) { bar.close(); return true }
