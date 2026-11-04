@@ -273,9 +273,15 @@ const DSH_SCAN_WINDOW_MS = 26 * 3600 * 1000
 const DSH_PROJ_DIR = path.join(DSH_HOME, 'storages', 'session_projcache', 'sessions')
 
 // ===== 应用图标资源 =====
-// OpenLoom.icns 留作将来打包用；运行时 Dock/窗口图标用 png（跨平台通用）。
+// 三份资源，各走各的通道（2026-11-04 重制，见 DESIGN.md「应用图标」）：
+//   macOS    → app.dock.setIcon(OpenLoom.png)，1024 正方形、Apple 圆角、带 alpha
+//   Windows  → BrowserWindow icon 用 OpenLoom.ico，多尺寸内嵌（16/24/32/48/64 DIB +
+//              128/256 PNG），让系统自己去挑，比自己缩 1024 清楚得多
+//   Linux    → 同 macOS 用 png
+// OpenLoom.icns 仍留作将来打包用（无打包流程时无人引用）。
 const APP_ICON_PATH = path.join(__dirname, 'assets', 'OpenLoom.png')
-const APP_ICON = { icon: APP_ICON_PATH }
+const APP_ICON_ICO = path.join(__dirname, 'assets', 'OpenLoom.ico')
+const APP_ICON = { icon: process.platform === 'win32' ? APP_ICON_ICO : APP_ICON_PATH }
 const dshLastActive = new Map()   // sessionKey -> 上次扫描是否活跃（转变检测用）
 // 待审批状态（由 dsh-openloom-bridge 插件经 POST /dsh-event 实时推送维护）：
 //   sessionId -> { id: 审批id, title, ts }

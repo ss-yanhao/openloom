@@ -334,6 +334,78 @@ v3 把控制面直接暴露成 **标准 MCP server**：宿主只认工具名和 
 
 新增的图标：`moon`（网页深色）、`languages`（翻译）、`image`（截图）——这三个插件此前只有文字 glyph。
 
+## 应用图标（2026-11-04 重制，yanhao 报「方形 logo 与 macOS 格格不入」）
+
+### 根因：不是画得不好，是没有 alpha 通道
+
+原 `assets/OpenLoom.png` 是 1024×1024、PNG **colortype 2（RGB）**，四角像素不透明浅灰
+`(201~224)`。macOS 的 Dock 里没有「圆角蒙版」这一步——系统直接按 alpha 合成，所以一张
+RGB 铺满的图永远是一个**实心方块**，无论里面画什么。`OpenLoom.icns` 的 11 个切片同样
+全是 colortype 2，`assets/web/*` 四张也一样。**四份资源、同一处缺陷。**
+
+几何上原图其实没大问题：去掉烘焙在图里的投影后，盘面 850~856 见方、位于 `(102,102)`，
+占画布 83.0%——和 Apple 的 82.8% 几乎一样。所以要修的只有三件事：**补 alpha**、**去投影**、
+**居中**（原图中心偏右下约 15px）。
+
+### 目标几何：量出来的，不是抄的
+
+用 `iconutil -c iconset` 抽出系统 app 的 icns，量 `icon_128x128@2x.png`（256px）：
+
+| 来源 | body 占画布 | 圆角 r / 边长 | 备注 |
+|---|---|---|---|
+| `/System/Applications/{Notes,Music,Maps,Calculator,Photos}` | **82.8%** | **21.7%**（n=2.0 标准圆，RMSE 1.36px） | 五个 app 完全一致 |
+| QQ / Obsidian / IINA / NeteaseMusic | 80.5~82.4% | 21.4~23.0% | 第三方跟得很齐 |
+| **本图标（新）** | **82.81%**（848/1024） | **22.5%**（r=190 / body 848） | 取 Apple 与第三方的交集 |
+
+**是标准圆不是 squircle**：对系统图标做 superellipse 拟合，n=2.0 才收敛，n=2.5/3 的残差明显更大。
+r 比值 22.5% 落在 21.7%（系统）与 23.0%（QQ）之间，观感上和邻居齐平。
+
+### 生成流程（本机无 Pillow / ImageMagick，全部手写 Python）
+
+`/usr/bin/sips -s format bmp` 转 24bpp BMP → 自己解 BMP → 四边洪水填充去背景
+（`BARRIER=26`，**保留玻璃盘内部的浅色**，不能一刀切阈值）→ 用 `AM` alpha matte 得软边 →
+裁 850 见方 → 缩到 848 居中 → 套 r=190 圆角蒙版 → 自己写 zlib + PNG（colortype 6）落盘。
+
+踩过的四个坑（**别重试**，都试过且都不可信）：
+1. 「最陡梯度」定盘边缘 → 玻璃质感内部本身有强梯度，四次拟合出 r=124/152/158/216 自相矛盾。
+2. 圆形弧拟合圆角 → 原图圆角是**渲染出来的近似圆角**，四角半径 125~254 各不相同，不可反推。
+3. 背景逐像素反解 → 渐变本身有噪声和光晕（残差 p95=38.9），只能做阈值 mask。
+4. 用 alpha 覆盖率（60.0%）和 Apple 的 82.8% 对比 → **两个指标不同源**，不可直接比。
+
+### 三平台各走各的通道（`main.js:275-284`）
+
+```js
+const APP_ICON_PATH = path.join(__dirname, 'assets', 'OpenLoom.png')
+const APP_ICON_ICO  = path.join(__dirname, 'assets', 'OpenLoom.ico')
+const APP_ICON = { icon: process.platform === 'win32' ? APP_ICON_ICO : APP_ICON_PATH }
+```
+
+- **macOS**：`app.dock.setIcon(APP_ICON_PATH)`（`main.js:2471`，dev 模式下改不了 Electron 本体图标，Dock 可以）
+- **Windows**：窗口 `icon` 用 `.ico` —— **多尺寸内嵌是关键**，让系统自己挑 16/32，
+  比拿 1024 现缩清楚得多。7 个尺寸：`16/24/32/48/64` 走 **DIB(32bpp + AND 掩码)**，
+  `128/256` 走 **PNG**（Vista+ 全支持，体积小）。小尺寸用 DIB 是因为个别 Windows 外壳版本
+  对 PNG 压缩的小图标处理不一致。
+- **Linux**：同 macOS，用 png。
+
+### 其余产物
+
+| 文件 | 尺寸 | 说明 |
+|---|---|---|
+| `assets/OpenLoom.png` | 1024 RGBA | 主图，Dock / Linux 窗口 |
+| `assets/OpenLoom.icns` | 10 切片 | `iconutil` 从 iconset 打，仍留作将来打包 |
+| `assets/OpenLoom.ico` | 7 切片 | Windows 窗口图标 |
+| `assets/web/apple-touch-icon.png` | 180 **不透明** | iOS 会把透明区涂黑，**刻意 flatten 到白底** |
+| `assets/web/favicon-{48,32,16}.png` | 对应尺寸 | 走 alpha，标签页背景是壳层色 |
+
+favicon 引用在 `index.html:8-11`、`little.html:6`，**路径不变**，只换文件内容。
+
+### 验收
+
+- 全部资源 `colortype 6`（RGBA）；`apple-touch-icon` 最小 alpha = 255（不透明）
+- 主图 alpha bbox `x[88,935] y[88,935]` = **848×848**，四边内边距均为 **88**（严格居中）
+- `iconutil -c iconset` 能解回 11 个切片、`sips` 能读 `.ico`（256×256 colortype 6）
+- 与 Notes/Music/Maps/Calculator/Photos 并排渲染成 Dock 行，圆角与占比肉眼齐平
+
 ## 字重与字号规范（2026-10-13 硬性条款）
 
 字体栈全项目统一：`-apple-system, "SF Pro Text", "PingFang SC", sans-serif`。
