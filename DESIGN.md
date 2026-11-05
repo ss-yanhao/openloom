@@ -2291,6 +2291,31 @@ window.__olTheme.set(p)       // 写 localStorage['miniarc.theme'] 并立即生�
    做键，已经在书签/命令分组里的同一条不再重复列在「最近使用」。
 3. **不记标签**：标签本来就在「已打开」里，记进最近使用只会让它们在关掉后指向死 id。
 
+### 面板里的图标从哪来（2026-11-05 修）
+
+面板里三类条目要图，来源各不同：已打开标签自带 `favicon`；书签节点有 `node.fav`
+（16×16 内联 png，`bcItem` 一直在用）；历史条目**只有 `{title,url,at}`**，从导入那天起就没存过图标。
+
+2026-11-05 之前，书签和历史都拿不到图，面板里一律是首字色块 —— 两个原因叠在一起：
+`buildSuggestions` 的书签分支没把 `node.fav` 传出来；`renderPal` 的图片分支写死
+`it.type === 'tab' && it.favicon`，等于把另外两类挡在门外。
+
+修法是抽一个取图层，三种条目共用一个 `it.favicon`：
+
+| 函数 | 职责 |
+|---|---|
+| `siteIconOf(url)` | 从内存里的 `SITE_ICONS` 按 origin 取站点大图，非 http(s) 一律返回空 |
+| `preloadSiteIcons()` | 启动时 `shellBridge.iconAll()` 拉一次整表进内存；面板开着就重渲染一次 |
+| `buildSuggestions` | 书签 = `siteIconOf(url) || node.fav`；历史 = `siteIconOf(url)` |
+| `renderPal` | `else if (it.favicon)` —— 不分条目类型，有图就画，没图才退 `fallbackFav` |
+
+两条纪律：
+
+1. **面板里不能有 `await`**。站点缓存是异步 IPC，等它回来再渲染等于每次按 Tab 都闪一下；
+   所以缓存必须在启动时预拉进内存，`renderPal` 全程同步读。
+2. **图标不随「最近使用」落盘**。`miniarc.pal.recent` 只记能重建条目的字段；
+   书签的 inline png 动辄上千字符，存 5 份既占地方又会过期，展开时按 url 现算即可。
+
 ## 侧边栏图标栏：5 列 + Chrome 扩展行接通（2026-10-27）
 
 ### 一、插件格为什么"松"，怎么收

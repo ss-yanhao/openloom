@@ -984,7 +984,7 @@
     background: var(--ol-surface-raised); color: var(--ol-text); font-weight: 500;
     box-shadow: 0 0 0 0.5px var(--ol-line);
   }
-  /* 页脚：左侧说明 + 右侧面包屑（版本号只在「关于」里出现） */
+  /* 页脚：只有右侧面包屑（版本号只在「关于」里出现） */
   .s-foot {
     display: flex; align-items: center; gap: 8px; padding: 9px 22px; flex-shrink: 0;
     border-top: 0.5px solid var(--ol-hairline);
@@ -1950,7 +1950,7 @@
         <nav class="s-nav" id="s-nav"></nav>
         <div class="body"></div>
       </div>
-      <div class="s-foot">改动即时生效，没有「保存」按钮<span class="r" id="s-path">设置</span></div>
+      <div class="s-foot"><span class="r" id="s-path">设置</span></div>
     </div>
   </div>
 
@@ -5047,6 +5047,31 @@
     const o = palPrefs(); o[k] = v
     localStorage.setItem('miniarc.pal', JSON.stringify(o))
   }
+  /* —— 命令面板的站点图标（2026-11-05）——
+     面板里三类条目要图：已打开标签（自带 favicon）、书签（node.fav，16×16）、历史（什么都没有）。
+     书签以前根本没把 node.fav 传进来，于是面板里全是首字色块 —— 而侧边栏同一批书签是有图的，
+     同一份数据在两处长得不一样，这不是风格差异，是漏传。
+     历史只有 {title,url,at}，没有图标字段，只能按 origin 反查主进程的站点缓存。
+     那份缓存是异步 IPC，等它回来再渲染等于每按一次 Tab 都闪一下，所以在启动时拉一次存内存，
+     renderPal 全程同步读 —— 面板是「按下就要出」的东西，不能有 await。 */
+  const SITE_ICONS = {}
+  function siteIconOf(url) {
+    let u = null
+    try { u = new URL(url) } catch (_e) { return '' }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    const e = SITE_ICONS[u.origin]
+    return (e && e.u) || ''
+  }
+  function preloadSiteIcons() {
+    if (!window.shellBridge || !window.shellBridge.iconAll) return
+    window.shellBridge.iconAll().then(m => {
+      if (!m || typeof m !== 'object') return
+      Object.assign(SITE_ICONS, m)
+      // 缓存回来时面板可能正开着（用户按得比抓图快），就地补一次图标，不重排
+      if (palOpen) renderPal()
+    }).catch(() => {})
+  }
+
   const PAL_RECENT_LS = 'miniarc.pal.recent'
   function palRecent() {
     try { const v = JSON.parse(localStorage.getItem(PAL_RECENT_LS) || '[]'); return Array.isArray(v) ? v : [] } catch (_e) { return [] }
@@ -5125,14 +5150,18 @@
     const openTabs = !tabsOn ? [] : tabs
       .filter(t => hit(t.title, t.wv ? t.wv.getAttribute('src') : t.url))   // 已释放标签用留档 URL 匹配
       .map(t => ({ type: 'tab', tabId: t.id, title: t.title, url: t.wv ? t.wv.getAttribute('src') : t.url, favicon: t.favicon }))
+    // 书签带 node.fav（16×16 内联 png）：侧边栏一直用它，面板漏传就成了首字色块。
+    // 顺序是「站点缓存的大图 → node.fav」：前者是抓来的原始尺寸（128 左右），缩到 16px 更清楚；
+    // node.fav 是 16×16，在 2x 屏上拉伸会糊，只在没有大图时兜底。
     const marks = !P.marks ? [] : BM.allUrls()
       .filter(x => hit(x.node.name, x.node.url))
-      .map(x => ({ type: 'bookmark', title: x.node.name, url: x.node.url }))
+      .map(x => ({ type: 'bookmark', title: x.node.name, url: x.node.url, favicon: siteIconOf(x.node.url) || x.node.fav || '' }))
     // 历史：Chrome 导入的浏览记录，只做「搜得到、点得开」，不进默认空查询（否则面板一开就一堆噪音）
+    // 图标只能按 origin 反查站点缓存：历史条目本身只有 {title,url,at}，从导入那天起就没存过图标。
     const hist = (!q || !P.hist) ? [] : historyList
       .filter(h => hit(h.title, h.url))
       .slice(0, 6)
-      .map(h => ({ type: 'history', title: h.title || h.url, url: h.url }))
+      .map(h => ({ type: 'history', title: h.title || h.url, url: h.url, favicon: siteIconOf(h.url) }))
     // 内置命令：通道分工的快捷入口（对照阅读→分栏；探索→新标签；小窗只留外部入站）
     const BUILTIN_CMDS = [
       { cmd: 'split', title: '分栏模式', url: '左右对照 · 第二栏自选页面 · 拖标签并入', icon: 'columns' },
@@ -5147,10 +5176,15 @@
       .map(p => ({ type: 'command', pluginId: p.id, title: p.name, url: p.description || '', glyph: p.glyph, icon: p.icon, img: p.img, color: p.color }))
     const rest = [...openTabs, ...marks, ...hist, ...builtins, ...cmds]
     // 最近使用：只在空查询时出现，排在最前；已经在下面分组里的同一条不重复列
+    // 图标不随条目落盘（书签的 inline png 动辄上千字符，存 5 份毫无意义且会过期），
+    // 每次展开时按 url 现算 —— 这几类条目的图本来就只有一个来源。
     const seen = new Set(rest.map(palKeyOf))
     const recent = (q || !P.recent) ? [] : palRecent()
       .filter(x => !seen.has(x.key))
-      .map(x => Object.assign({}, x, { recentFlag: true }))
+      .map(x => Object.assign({}, x, {
+        recentFlag: true,
+        favicon: x.favicon || (x.type === 'bookmark' ? (siteIconOf(x.url) || ((BM.findByUrl(x.url) || {}).node || {}).fav || '') : siteIconOf(x.url)),
+      }))
     const limit = Math.max(4, Number(P.limit) || 12)
     palItems = [...recent, ...rest].slice(0, limit)
     palSel = palItems.length ? 0 : -1
@@ -5194,7 +5228,9 @@
           chip.style.cssText = `display:flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:5px;background:${it.color};color:#fff;font-size:9px;font-weight:700`
           fav.appendChild(chip)
         }
-      } else if (it.type === 'tab' && it.favicon) {
+      } else if (it.favicon) {
+        // 标签 / 书签 / 历史共用这一支：只要有图就画图，没图才退回首字色块。
+        // 以前这里写死 type === 'tab'，等于把书签和历史挡在了图标之外。
         const img = document.createElement('img')
         img.src = it.favicon
         img.onerror = () => { fav.innerHTML = ''; fallbackFav(fav, { title: it.title }) }
@@ -5694,16 +5730,16 @@
   const sBody = settingsEl.querySelector('.body')
   const sNav = document.getElementById('s-nav')
   const S_PAGES = {
-    appearance: { icon: 'sun',      name: '外观',       group: '浏览', desc: '设置界面颜色与过渡动效。网页内容的深色由「网页深色」插件单独控制。', render: renderAppearanceSettings },
+    appearance: { icon: 'sun',      name: '外观',       group: '浏览', desc: '界面颜色与过渡动效。', render: renderAppearanceSettings },
     search:     { icon: 'search',   name: '搜索与启动', group: '浏览', desc: '指定地址栏的默认搜索引擎，以及新标签页与启动时打开的页面。', render: renderSearchSettings },
     browsing:   { icon: 'compass',  name: '浏览',       group: '浏览', desc: '内存回收策略与下载位置。', render: renderBrowsingSettings },
-    ctxmenu:    { icon: 'mouse-pointer', name: '右键菜单', group: '浏览', desc: '决定右键网页时出现哪些条目。不可用的操作会自动置灰，关闭的条目不再出现。', render: renderCtxMenuSettings },
+    ctxmenu:    { icon: 'mouse-pointer', name: '右键菜单', group: '浏览', desc: '决定右键网页时出现哪些条目。', render: renderCtxMenuSettings },
     gesture:    { icon: 'hand',     name: '手势',       group: '浏览', desc: '用触控板的双指左右滑动切换上一页与下一页。', render: renderGestureSettings },
-    extensions: { icon: 'puzzle',   name: '扩展与插件', group: '扩展', desc: '两个安装通道：OpenLoom 插件遵循本应用的插件契约，Chrome 扩展仅做兼容加载。', render: renderExtensionsSettings },
+    extensions: { icon: 'puzzle',   name: '扩展与插件', group: '扩展', desc: '安装与管理 OpenLoom 插件和 Chrome 扩展。', render: renderExtensionsSettings },
     workbench:  { icon: 'bot',      name: 'AI 工作台',  group: '扩展', desc: '管理 AI 工作台可用的模型来源，以及对话可携带的页面内容。', render: renderWorkbenchSettings },
     data:       { icon: 'inbox',    name: '数据与隐私', group: '数据', desc: '从 Chrome 一次性迁移书签、历史记录与登录状态，或清除本机的网页数据。', render: renderDataSettings },
-    passwords:  { icon: 'key',      name: '密码',       group: '数据', desc: '保存登录凭据并在网页里自动填充。指纹解锁，明文永不落盘。', render: renderPasswordSettings },
-    palette:    { icon: 'command',  name: '命令面板',   group: '系统', desc: '设置命令面板检索哪些来源，以及面板打开时显示哪些内容。', render: renderPaletteSettings },
+    passwords:  { icon: 'key',      name: '密码',       group: '数据', desc: '保存登录凭据并在网页里自动填充。', render: renderPasswordSettings },
+    palette:    { icon: 'command',  name: '命令面板',   group: '系统', desc: '选择命令面板的检索来源与显示内容。', render: renderPaletteSettings },
     shortcuts:  { icon: 'keyboard', name: '快捷键',     group: '系统', desc: '为每个动作指定快捷键，组合冲突时即时提示。', render: renderShortcutSettings },
     notify:     { icon: 'bell',     name: '通知',       group: '系统', desc: '决定哪些来源可以弹出通知，以及是否保留通知历史。', render: renderNotifySettings },
     safety:     { icon: 'shield',   name: '安全与恢复', group: '系统', desc: '界面异常时从此处恢复到可用状态。', render: renderSafetySettings },
@@ -5966,7 +6002,7 @@
     }
 
     if (!plug.length) {
-      body.appendChild(setRow('<div class="grow"><div class="sub">还没有插件声明快捷键 · 插件在 manifest 里通过 ctx.shortcut() 注册，会自动出现在这里</div></div>'))
+      body.appendChild(setRow('<div class="grow"><div class="sub">暂无插件快捷键</div></div>'))
     }
   }
 
@@ -6097,7 +6133,7 @@
     body.appendChild(dlRow)
 
     body.appendChild(secTitle('系统'))
-    const defRow = row('默认浏览器', '在 macOS 系统设置中指定；需分发版本才能注册为默认浏览器')
+    const defRow = row('默认浏览器', '在 macOS 系统设置中指定')
     defRow.appendChild(mkMiniBtn('打开系统设置', () => window.shellBridge && shellBridge.openSystem('systemSettings')))
     body.appendChild(defRow)
   }
@@ -6107,7 +6143,7 @@
   // 输入框里没有「图片另存为」），一刀切只有一个开关满足不了「我只想留复制和后退」。
   // 分组直接用 CTX_GROUPS —— 菜单渲染与设置页读同一张表，不写第二份。
   function renderCtxMenuSettings(body) {
-    const master = row('启用网页右键菜单', '关闭后右键网页不做任何反应，与未实现时一致')
+    const master = row('启用网页右键菜单', '关闭后右键网页不再弹出条目')
     master.appendChild(mkSwitch(ctxPrefs.enabled !== false, (el) => {
       const on = el.classList.toggle('on')
       ctxPrefs.enabled = on
@@ -6129,7 +6165,7 @@
     }
 
     body.appendChild(secTitle('重置'))
-    const reset = row('恢复默认', '把所有条目重新打开；不影响其他设置')
+    const reset = row('恢复默认', '重新打开全部条目')
     reset.appendChild(mkMiniBtn('恢复默认', () => {
       ctxPrefs = {}
       ctxSave()
@@ -6160,8 +6196,7 @@
 
     body.appendChild(secTitle('说明'))
     body.appendChild(setRow('<div class="grow"><div>只在页面到边时触发</div>' +
-      '<div class="sub">这是 Chrome 的既有语义：页面还能横向滚（代码块、宽表格）时，横滑属于页面而不是浏览器。' +
-      '新开的标签要刷新一次才会挂上手势，已打开的页面不会自动注入。</div></div>'))
+      '<div class="sub">页面仍可横向滚动时（代码块、宽表格），横滑由页面处理。手势在页面加载后生效。</div></div>'))
   }
 
   // ===== 数据 · 密码（2026-10-28）=====
@@ -6182,7 +6217,7 @@
 
     // —— 导入 ——
     body.appendChild(secTitle('从 Chrome 迁移'))
-    const r1 = row('直接读取 Chrome', '不用手动导出。需要系统「完全磁盘访问权限」，并允许访问「Chrome Safe Storage」这个钥匙串条目')
+    const r1 = row('直接读取 Chrome', '需要系统的完全磁盘访问权限')
     const btnChrome = mkMiniBtn('导入', async () => {
       btnChrome.disabled = true
       btnChrome.textContent = '导入中…'
@@ -6203,7 +6238,7 @@
     body.appendChild(r1)
 
     // —— 权限：TCC 是「直接读 Chrome」唯一的拦路虎，所以把「加哪个 App、去哪儿加」摆到页面上 ——
-    const permRow = row('完全磁盘访问权限', '加一次就长期有效；不加也能用下面的 CSV 导入')
+    const permRow = row('完全磁盘访问权限', '授权一次长期有效；未授权时可用下方的 CSV 导入')
     permRow.appendChild(mkMiniBtn('在访达中显示', () => shellBridge.openSystem('appBundle'), '把这个 .app 拖进授权列表'))
     permRow.appendChild(mkMiniBtn('打开系统设置', () => shellBridge.openSystem('fullDiskAccess'), '系统设置 → 隐私与安全性 → 完全磁盘访问权限'))
     body.appendChild(permRow)
@@ -6219,7 +6254,7 @@
       })
     }
 
-    const r2 = row('导入 CSV', 'Chrome 设置 → 自动填充与密码 → Google 密码管理工具 → 导出密码。那个文件是明文，导入完请立刻删除')
+    const r2 = row('导入 CSV', 'Chrome 设置 → 自动填充与密码 → Google 密码管理工具 → 导出密码。导出文件为明文，导入后请删除')
     const file = document.createElement('input')
     file.type = 'file'
     file.accept = '.csv,text/csv'
@@ -6258,16 +6293,13 @@
     listBox.id = 'pw-list'
     body.appendChild(listBox)
 
-    body.appendChild(secTitle('它怎么工作'))
+    body.appendChild(secTitle('工作原理'))
     body.appendChild(setRow('<div class="grow"><div>存储</div>' +
-      '<div class="sub">整库用系统加密（safeStorage）后写入 userData/vault.bin，权限 600。' +
-      '密钥由登录钥匙串保管，随用户登录解锁 —— 和 Chrome 静默解密 cookie 是同一套机制；系统加密不可用时宁可拒绝写入，也不落明文。</div></div>'))
+      '<div class="sub">整库由系统加密后保存在本机，密钥随用户登录解锁。系统加密不可用时拒绝写入。</div></div>'))
     body.appendChild(setRow('<div class="grow"><div>填充</div>' +
-      '<div class="sub">网页里出现密码框时，若该站点存过密码才会出现下拉。点选后由主进程验指纹、' +
-      '把明文直接发给那个页面，外壳的 JS 全程看不到密码。没存过密码的站点不弹任何东西。</div></div>'))
-    body.appendChild(setRow('<div class="grow"><div>边界</div>' +
-      '<div class="sub">只注入主 frame：iframe 里的登录框（部分企业 SSO）暂不识别；' +
-      '也不认 shadow DOM 内部的输入框。这两条是已知限制，不是偶发故障。</div></div>'))
+      '<div class="sub">网页出现密码框且该站点存有密码时列出候选。选择后验证指纹，密码只交给该页面。</div></div>'))
+    body.appendChild(setRow('<div class="grow"><div>范围</div>' +
+      '<div class="sub">仅识别页面主框架中的密码框；内嵌框架内的登录框不识别。</div></div>'))
 
     async function refresh() {
       const st = await shellBridge.vaultStatus()
@@ -6278,7 +6310,7 @@
       }
       const bits = [st.count + ' 条记录']
       bits.push(st.available ? '系统加密可用' : '系统加密不可用（禁止写入）')
-      bits.push(st.canTouch ? 'Touch ID 可用' : '本机不支持 Touch ID，仅由系统登录保护')
+      bits.push(st.canTouch ? 'Touch ID 可用' : '本机无 Touch ID，由系统登录保护')
       if (st.broken) bits.push('上次解密失败：' + st.broken)
       sub.textContent = bits.join(' · ')
 
@@ -6627,7 +6659,7 @@
     dirRow.appendChild(mkMiniBtn('打开目录', () => window.shellBridge && shellBridge.openSystem('extensions')))
     body.appendChild(dirRow)
 
-    const storeRow = row('Chrome 应用商店', '商店不允许非 Chrome 浏览器安装，需下载 .crx 后解压成目录再放进来')
+    const storeRow = row('Chrome 应用商店', '下载 .crx，解压为目录后放入扩展目录')
     storeRow.appendChild(mkMiniBtn('在网页中打开', () => {
       createTab('https://chromewebstore.google.com/')
       closeSettings()
@@ -6699,7 +6731,7 @@
       chip.innerHTML = icon('puzzle', 11); chip.style.background = '#86868b'
       const g = document.createElement('div'); g.className = 'grow'
       const sub = document.createElement('div'); sub.className = 'sub'
-      sub.textContent = enabled ? '已启用 · 更改立即生效' : '已停用 · 未加载'
+      sub.textContent = enabled ? '已启用' : '已停用'
       g.innerHTML = '<div>' + name + (e.version ? ' <span style="color:#a0a0a6;font-size:11px">v' + e.version + '</span>' : '') + '</div>'
       g.appendChild(sub)
 
@@ -6708,7 +6740,7 @@
         setExtensionDisabled(key, !on)
         sub.textContent = on ? '正在启用…' : '正在停用…'
         await applyPrefs()
-        sub.textContent = on ? '已启用 · 更改立即生效' : '已停用 · 未加载'
+        sub.textContent = on ? '已启用' : '已停用'
         showToast(name + (on ? ' 已启用' : ' 已停用'))
       })
       row.append(chip, g)
@@ -6852,7 +6884,7 @@
         wrap.appendChild(secTitle('已安装的第三方 · ' + thirdList.length + ' 个'))
         for (const m of thirdList) wrap.appendChild(pluginRow({ ...m, source: 'installed' }, false))
         if (!thirdList.length) {
-          const empty = setRow('<div class="grow"><div>还没有安装第三方插件</div><div class="sub">插件商店开放前，可以先用「从文件安装」装一个 .zip 包</div></div>')
+          const empty = setRow('<div class="grow"><div>还没有安装第三方插件</div><div class="sub">可用「从文件安装」装一个 .zip 包</div></div>')
           empty.appendChild(mkMiniBtn('去商店', () => setExtView('store')))
           wrap.appendChild(empty)
         }
@@ -7623,7 +7655,7 @@
     body.appendChild(secTitle('版本'))
     body.appendChild(row('OpenLoom ' + (ver ? ver.content : ''),
       'Chromium ' + (mChrome ? mChrome[1] : '未知') + ' · Electron ' + (mElectron ? mElectron[1] : '未知')))
-    body.appendChild(row('项目准则', '开源；内置功能一律插件化，界面可组合扩展，不引入重型依赖'))
+    body.appendChild(row('项目准则', '开源；内置功能以插件实现'))
 
     body.appendChild(secTitle('诊断'))
     const vRow = row('内核信息', '查看完整内核参数与命令行开关，用于排查渲染问题')
@@ -8542,7 +8574,7 @@
     // 自测合成一行两键：原来是「试一试」「通知自测」两节各一个按钮，
     // 设置页里出现两个开发自测节，读起来像开发日志（2026-10-27 合并）
     body.appendChild(secTitle('自测'))
-    const selfRow = row('跑一遍通知与任务岛', '发送通知以验证堆叠与去重；运行 8 秒任务以验证折叠、展开与结束回执')
+    const selfRow = row('跑一遍通知与任务岛', '发送一条通知，并演示一个任务从开始到结束的过程')
     selfRow.appendChild(mkMiniBtn('跑任务', () => {
       const h = activity({ id: 'selftest-live', title: '演示任务 · 整理标签', detail: '8 秒后自动完成', progress: 0 })
       let p = 0
@@ -9509,6 +9541,7 @@
   mountExtActions()
   renderSpaces()
   restoreSession()   // 上次的标签回来了；没有会话记录时才建一个空白新标签
+  preloadSiteIcons()  // 站点大图缓存进内存，命令面板的书签/历史要靠它出图标
   // 关窗/重载前补一次落盘：scheduleSessionSave 有 400ms 防抖，最后一步变化可能赶不上
   window.addEventListener('beforeunload', saveSession)
   // 侧边栏收起状态（静默恢复，不弹 toast）
