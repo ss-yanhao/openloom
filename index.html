@@ -850,9 +850,8 @@
     display: flex; flex-direction: column; overflow: hidden;
   }
   /* 顶栏只剩关闭键（绝对定位）：原型里没有顶栏，页面名交给内容区 .set-head，
-     否则一屏两个加粗标题；面包屑挪到页脚右下。 */
+     否则一屏两个加粗标题。页脚已取消（2026-11-05）：页面名只在 .set-head 出现一次。 */
   #settings .card header { position: absolute; top: 8px; right: 10px; z-index: 3; }
-  #settings .card header #s-crumb { display: none; }
   #settings .card header .s-close {
     border: none; background: none; cursor: pointer; color: var(--ol-text-tertiary);
     font-size: 13px; line-height: 1; padding: 5px 7px; border-radius: var(--ol-radius-xs);
@@ -1012,14 +1011,6 @@
     background: var(--ol-surface-raised); color: var(--ol-text); font-weight: 500;
     box-shadow: 0 0 0 0.5px var(--ol-line);
   }
-  /* 页脚：只有右侧面包屑（版本号只在「关于」里出现） */
-  .s-foot {
-    display: flex; align-items: center; gap: 8px; padding: 9px 22px; flex-shrink: 0;
-    border-top: 0.5px solid var(--ol-hairline);
-    font-size: var(--ol-text-xs); color: var(--ol-text-tertiary);
-  }
-  .s-foot .r { margin-left: auto; }
-
   /* —— 数据同步引导卡（软件设置顶部 / Chrome 设置·你与 OpenLoom）—— */
   /* 同步入口也走扁平行：它不再是「首页大卡」，而是「数据与隐私」里的一行 */
   .sync-card {
@@ -1973,12 +1964,11 @@
        顶部标题只写「设置」，页面名与一句话说明由 showSettingsPage 统一画在内容区顶部。 -->
   <div id="settings">
     <div class="card">
-      <header><span id="s-crumb">设置</span><button class="s-close">✕</button></header>
+      <header><button class="s-close">✕</button></header>
       <div class="s-layout">
         <nav class="s-nav" id="s-nav"></nav>
         <div class="body"></div>
       </div>
-      <div class="s-foot"><span class="r" id="s-path">设置</span></div>
     </div>
   </div>
 
@@ -5908,9 +5898,6 @@
     localStorage.setItem('miniarc.setPage', key)
     sBody.innerHTML = ''
     sBody.appendChild(setHead(p.name, p.desc))
-    // 页脚右下角是面包屑（原型如此）：卡片里只有一个页面名，不重复第二处
-    const sp = document.getElementById('s-path')
-    if (sp) sp.textContent = '设置 · ' + p.name
     p.render(sBody)
     // 换页才回到顶部；同页刷新（改完就地重画）要保住滚动位置，否则每拨一个开关都跳一下
     if (changed) sBody.scrollTop = 0
