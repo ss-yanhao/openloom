@@ -42,6 +42,24 @@ UI 与功能全部由本仓库的代码自绘和定义 —— 这也是 Arc 本�
    ⚠️ 配套铁律：`attachOverlayScroll` 是往容器里塞 overlay 子元素——容器若用
    `innerHTML=''` 重绘会把它一起删掉。重绘型列表必须分两层：外层滚动容器挂
    overlay 一次，内层 flow 承载内容与重绘（wb-flow / dsh taskFlow 即此模式）。
+6. **同一份数据只加载一次（项目级硬性条款，2026-11-05 yanhao 确立）**。
+   插件与壳层**同源同 realm**（插件是 `<script src="plugins/x.js">`，共享同一个 `window`），
+   所以「插件再取一遍」不是隔离代价，是纯浪费。凡是跨进程/跨模块共享的只读数据
+   （站点图标、扩展清单、插件清单、由 localStorage 反序列化出来的结构），一律：
+   - **一个拥有者**。表放壳层顶层（`SITE_ICONS` / `extMeta`），插件通过 `ctx` 读，
+     不再自己 `Object.assign` 一份。抓到的增量用 `siteIconsMerge()` 并回同一张表。
+   - **一个入口 + 在途 Promise 合流**。`siteIconsReady()` / `loadExtMeta()` 在首次调用时
+     建立 `xxxPromise`，并发调用方共用同一个 Promise；成功或失败都要把 `xxxPromise` 置空，
+     否则一次失败会让后续调用永远拿到同一个被拒的 Promise。
+   - **主进程侧带签名缓存**。`scanInstalledPlugins()` 用「目录 mtime + 每个 manifest 的
+     mtime/size」做签名，命中只 stat 不读盘；安装/卸载主动置空缓存，需要强制重扫就传 `force`。
+   - **配色与哈希不许抄第二份**。`window.__olFav`（`index.html` head 第一块）是「首字 +
+     哈希色」的唯一实现，壳层 `fallbackFav`、书签插件的 `favColor/paintLetter/letterPh`
+     都走它。抄三份的直接后果是同一个站点在两处显示两种颜色，而且两边都不报错。
+   - **拿不到 `ctx` 键先改 `registry.js`**。`makeCtx()` 是逐键白名单转发，宿主新增了
+     桥接键而不写进白名单，插件侧 `typeof ctx.x === 'function'` 恒假 —— 这是本项目
+     已经踩过两次的坑（`pinsbarCust`、`siteIconsTable`）。
+   自查口径：任何「同一次交互里同一份数据被取了两遍」的路径都算缺陷，不是优化项。
 
 ## Agent 控制接口（Ctrl API，2026-10-13 落地）
 

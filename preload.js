@@ -130,7 +130,8 @@ contextBridge.exposeInMainWorld('shellBridge', {
   chromeProbe: () => ipcRenderer.invoke('chrome-probe'),
   chromeImport: (opts) => ipcRenderer.invoke('chrome-import', opts),
   // ===== 插件管理（设置 · 插件 / 插件商店地基）=====
-  pluginsList: () => ipcRenderer.invoke('plugins:list'),
+  // force=true 跳过主进程清单缓存（装完/卸载后要立刻看到变化时用）
+  pluginsList: (opts) => ipcRenderer.invoke('plugins:list', opts || {}),
   pluginsInstall: (zip) => ipcRenderer.invoke('plugins:install', { zip }),
   pluginsUninstall: (id) => ipcRenderer.invoke('plugins:uninstall', id),
   pluginsFolder: () => ipcRenderer.invoke('plugins:folder'),

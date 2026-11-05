@@ -210,8 +210,13 @@
       barSlot: () => (host.barSlot ? host.barSlot() : null),
       // 侧边栏快捷启动槽（书签「钉到侧边栏」的落点）：壳层给容器，内容归插件
       sidebarSlot: () => (host.sidebarSlot ? host.sidebarSlot() : null),
-      // 站点大图标（书签 favicon 只有 16×16，网格 40px 显示必糊）：抓取在主进程，插件只读缓存
+      // 站点大图标（书签 favicon 只有 16×16，网格 40px 显示必糊）：抓取在主进程，插件只读缓存。
+      // 表归壳层所有：siteIcons() 是「等它就位」，siteIconsTable() 是「同步拿这张表的引用」，
+      // siteIconsMerge() 是「抓到的并回同一张表」。三个键都必须在白名单里逐个转发
+      // —— makeCtx 是逐键白名单，宿主加了键不写在这里，插件永远拿不到。
       siteIcons: () => (host.siteIcons ? host.siteIcons() : Promise.resolve({})),
+      siteIconsTable: () => (host.siteIconsTable ? host.siteIconsTable() : {}),
+      siteIconsMerge: (got) => (host.siteIconsMerge ? host.siteIconsMerge(got) : 0),
       grabSiteIcons: (urls, force) => (host.grabSiteIcons ? host.grabSiteIcons(urls, force) : Promise.resolve({})),
       setTopInset: (px) => (host.setTopInset ? host.setTopInset(px) : 0),
       mountPanel: () => host.mountPanel(p.id),   // 打开自己的 sidebar-panel

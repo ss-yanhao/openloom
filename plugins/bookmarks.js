@@ -29,8 +29,8 @@
   }
 
   // 域名色块兜底（不联网取 favicon：零请求、零闪烁、不把浏览记录发给第三方）
-  // 品牌色不在令牌体系内，深浅两态通用，刻意保留字面量。
-  const FAV_COLORS = ['#ff5f57', '#ff9f0a', '#32ade6', '#30d158', '#bf5af2', '#ff375f', '#64d2ff']
+  // 色板与哈希在壳层 head 的 window.__olFav 里 —— 这里不再自带一份。
+  const FAV_COLORS = (window.__olFav && window.__olFav.colors) || ['#ff5f57']
 
   const BAR_PIN_KEY = 'miniarc.bookmarks.barPinned'
   const VIEW_KEY = 'miniarc.bookmarks.view'        // 抽屉视图：list | grid
@@ -81,12 +81,24 @@
   function hostOf(url) {
     try { return new URL(url).hostname.replace(/^www\./, '') } catch (_e) { return url || '' }
   }
-  // ===== 站点图标（2026-10-28）=====
+  // ===== 站点图标（2026-10-28，2026-11-05 收归一张表）=====
   // 书签自带的 fav 是 Chrome 导出 HTML 里的 16×16 —— 抽屉网格按 40px 画、侧边栏按 22px 画，
   // 2x 屏要 80/44 物理像素，16px 硬拉必糊。这不是 CSS 能修的，只能换图。
-  // 壳层（主进程）按站点去要真实大图并落盘缓存，插件这边只读这张表：
-  //   ICONS.m[origin] = { u: dataURL, s: 原始边长 }
-  const ICONS = { m: {}, tried: new Set(), running: false }
+  // 壳层（主进程）按站点去要真实大图并落盘缓存。
+  // **这张表归壳层所有，插件不存第二份**：以前这里有个 ICONS.m 字典，启动时
+  // ctx.siteIcons() 又发一次 iconAll()，同一个 window 里就有了两套 1 MB 的表。
+  // 现在只读壳层的 SITE_ICONS（table()），本文件只保留「抓过哪些站」「是否在跑」这两个
+  // 纯属插件自己的进度状态。
+  //   table()[origin] = { u: dataURL, s: 原始边长 }
+  const ICONS = { tried: new Set(), running: false }
+  const EMPTY_ICONS = Object.freeze({})
+  function table() {
+    try { return (ctx && ctx.siteIconsTable && ctx.siteIconsTable()) || EMPTY_ICONS } catch (_e) { return EMPTY_ICONS }
+  }
+  function iconAt(host) {
+    const e = table()[host || '']
+    return (e && e.u) ? e : null
+  }
   function originOf(url) {
     try { const u = new URL(url); return (u.protocol === 'http:' || u.protocol === 'https:') ? u.origin : '' }
     catch (_e) { return '' }
@@ -95,17 +107,16 @@
 
   /** 一个书签该画哪张图：站点大图 > 书签自带 fav > 空（交给字母块） */
   function iconSrc(node) {
-    const hi = ICONS.m[originOf(node.url)]
-    if (hi && hi.u) return hi.u
+    const hi = iconAt(originOf(node.url))
+    if (hi) return hi.u
     return favOk(node.fav) ? node.fav : ''
   }
 
+  /** 字母块的配色：同一份 window.__olFav，与壳层、工作台算出同一个颜色 */
   function favColor(s) {
-    let h = 0
-    for (const ch of String(s || '')) h = (h * 31 + ch.charCodeAt(0)) % 997
-    return FAV_COLORS[h % FAV_COLORS.length]
+    return (window.__olFav ? window.__olFav.color(s) : FAV_COLORS[0])
   }
-  /** 字母块：不是设计，是兜底。域名首字母 + 哈希色，保证「没有图标」也不留白洞 */
+  /** 字母块：不是设计，是兜底。首字 + 哈希色，保证「没有图标」也不留白洞 */
   function paintLetter(box, size) {
     box.classList.remove('has-img')
     box.innerHTML = ''
@@ -113,10 +124,10 @@
     box.style.fontSize = Math.round(size * 0.52) + 'px'
     box.textContent = box.dataset.ch || '?'
   }
-  /** 按当前 ICONS / dataset.fav 画一遍（图标升级后原地换，不重排列表） */
+  /** 按壳层那张站点表 / dataset.fav 画一遍（图标升级后原地换，不重排列表） */
   function paintFav(box) {
     const size = Number(box.dataset.size) || 18
-    const hi = ICONS.m[box.dataset.host || '']
+    const hi = iconAt(box.dataset.host)
     const src = (hi && hi.u) || box.dataset.fav || ''
     box.classList.remove('has-img')
     box.innerHTML = ''
@@ -831,7 +842,7 @@
   }
   /** 侧边栏那一格：22px 显示，2x 屏要 44 物理像素 —— 站点给的 128/180 足够 */
   function paintPin(b) {
-    const hi = ICONS.m[b.dataset.host || '']
+    const hi = iconAt(b.dataset.host)
     const src = (hi && hi.u) || b.dataset.fav || ''
     b.innerHTML = ''
     if (!src) { b.appendChild(letterPh(b)); return }
@@ -855,16 +866,18 @@
     if (ICONS.running || !ctx || !ctx.grabSiteIcons) return
     ICONS.running = true
     try {
-      try { ICONS.m = Object.assign({}, (await ctx.siteIcons()) || {}, ICONS.m) } catch (_e) {}
-      if (Object.keys(ICONS.m).length) repaintIcons()
+      // 等壳层那张表就位（并发调用共用同一次 IPC，插件不再自己发一次）
+      try { await ctx.siteIcons() } catch (_e) {}
+      if (Object.keys(table()).length) repaintIcons()
       for (;;) {
         const bm = ctx.bookmarks()
+        const t = table()
         const batch = []
         const seen = new Set()
         for (const x of bm.allUrls()) {
           const o = originOf(x.node.url)
           if (!o || seen.has(o) || ICONS.tried.has(o)) continue
-          const cur = ICONS.m[o]
+          const cur = t[o]
           if (cur && cur.u) continue          // 已经有图的不再抓；force 只用来重试「没抓到」的
           seen.add(o)
           batch.push(x.node.url)
@@ -875,7 +888,11 @@
         let got = {}
         try { got = (await ctx.grabSiteIcons(batch, force)) || {} } catch (_e) { got = {} }
         const keys = Object.keys(got)
-        if (keys.length) { Object.assign(ICONS.m, got); repaintIcons(new Set(keys)) }
+        // 结果并进壳层那张表（唯一真源），插件只负责重画自己那几格
+        if (keys.length) {
+          if (ctx.siteIconsMerge) ctx.siteIconsMerge(got)
+          repaintIcons(new Set(keys))
+        }
         await new Promise(r => setTimeout(r, 300))
       }
     } finally { ICONS.running = false }

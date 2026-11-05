@@ -37,6 +37,34 @@
     mq.addEventListener('change', function () { if (pref() === 'system') apply() })
   })()
 </script>
+<script>
+  /* —— 首字色块：全应用唯一一份（2026-11-05 合并）——
+     「站点没有图标」时退到「首字 + 哈希色」这件事，以前在壳层 fallbackFav、书签插件
+     favColor/paintLetter/letterPh、AI 工作台 faviconImg 里各写过一遍，色板与哈希函数
+     一字不差地抄了三份。抄三份的直接后果：任何一处改色板，同一个站点在两个地方就是
+     两种颜色，而两边都不会报错。
+     色板与哈希放这里（head 第一块，早于所有插件脚本），壳层与插件共用同一份。 */
+  window.__olFav = (function () {
+    var COLORS = ['#ff5f57', '#ff9f0a', '#32ade6', '#30d158', '#bf5af2', '#ff375f', '#64d2ff']
+    function hash(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 997; return h }
+    return {
+      colors: COLORS,
+      /** 种子串（标题或域名）→ 色板里的一色 */
+      color: function (seed) { return COLORS[hash(String(seed || '')) % COLORS.length] },
+      /** 种子串 → 一个字（去掉首尾空白后取第一个字符，空串回 '?'） */
+      letter: function (seed) {
+        var t = String(seed || '').trim()
+        return t ? t.charAt(0).toUpperCase() : '?'
+      },
+      /** 给一个元素涂上「首字色块」的外观（调用方负责尺寸与圆角） */
+      paint: function (el, seed, sizePx) {
+        el.style.background = this.color(seed)
+        if (sizePx) el.style.fontSize = Math.round(sizePx * 0.52) + 'px'
+        el.textContent = this.letter(seed)
+      }
+    }
+  })()
+</script>
 <style>
   /* ===== Arc 风格外壳 v3：Spaces 生效 + 插件区 + 真 favicon ===== */
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -2630,12 +2658,18 @@
   // 修法：在 row 上捕获阶段 e.stopPropagation()，事件走不到那个节点，原生菜单就不会出现。
   // （只 preventDefault 不够：组件用的是 activate 而不是默认行为。）
   let extMeta = {}   // id → { name, options, popup }：外壳不知道 manifest，只能问主进程
+  let extMetaPromise = null
+  // 冷启动时三处会同时问（右键绑定时、打开扩展栏定制、首次右键菜单）：
+  // 共用一个在途 Promise，别把同一份 ext-prefs 拉三次。
   function loadExtMeta() {
     if (!(window.shellBridge && shellBridge.getExtPrefs)) return Promise.resolve(extMeta)
-    return shellBridge.getExtPrefs().then((res) => {
+    if (extMetaPromise) return extMetaPromise
+    extMetaPromise = shellBridge.getExtPrefs().then((res) => {
       for (const e of (res && res.list) || []) if (e.id) extMeta[e.id] = e
+      extMetaPromise = null
       return extMeta
-    }).catch(() => extMeta)
+    }).catch(() => { extMetaPromise = null; return extMeta })
+    return extMetaPromise
   }
   ;(function bindExtRowMenu() {
     const row = document.getElementById('ext-row')
@@ -4023,11 +4057,8 @@
   }
 
   function fallbackFav(fav, t) {
-    const colors = ['#ff5f57', '#ff9f0a', '#32ade6', '#30d158', '#bf5af2', '#ff375f', '#64d2ff']
-    let h = 0
-    for (const c of t.title) h = (h * 31 + c.charCodeAt(0)) % 997
-    fav.style.background = colors[h % colors.length]
-    fav.textContent = (t.title || '?').trim().charAt(0).toUpperCase() || '?'
+    // 色板与哈希在 head 的 window.__olFav 里，书签插件、工作台用的是同一份 —— 这里不再自带一份
+    window.__olFav.paint(fav, t.title)
   }
 
   // ===== 地址栏 =====
@@ -5047,14 +5078,19 @@
     const o = palPrefs(); o[k] = v
     localStorage.setItem('miniarc.pal', JSON.stringify(o))
   }
-  /* —— 命令面板的站点图标（2026-11-05）——
-     面板里三类条目要图：已打开标签（自带 favicon）、书签（node.fav，16×16）、历史（什么都没有）。
-     书签以前根本没把 node.fav 传进来，于是面板里全是首字色块 —— 而侧边栏同一批书签是有图的，
-     同一份数据在两处长得不一样，这不是风格差异，是漏传。
-     历史只有 {title,url,at}，没有图标字段，只能按 origin 反查主进程的站点缓存。
-     那份缓存是异步 IPC，等它回来再渲染等于每按一次 Tab 都闪一下，所以在启动时拉一次存内存，
-     renderPal 全程同步读 —— 面板是「按下就要出」的东西，不能有 await。 */
+  /* —— 站点图标：全应用只有这一张表（2026-11-05 合并）——
+     主进程按站点抓真实大图（apple-touch-icon → 首页声明 → /favicon.ico）落盘缓存；
+     壳层、书签插件、命令面板、侧边栏读的都是 SITE_ICONS 这一份。
+
+     为什么合并：以前壳层 preloadSiteIcons() 和书签插件 upgradeIcons() 各调一次
+     shellBridge.iconAll()，两次 IPC 各拿到一份 1.01 MB 的 JSON，两个闭包里各存一份。
+     插件是用 <script src> 加载的，与壳层同源同 realm（不是隔离世界），所以那不是跨进程
+     的必然开销，是同一份数据在同一个渲染进程里存了两遍。
+
+     取数是异步 IPC，等它回来再渲染等于每按一次 Tab 都闪一下，所以启动时拉一次存内存，
+     渲染全程同步读 —— 命令面板是「按下就要出」的东西，不能有 await。 */
   const SITE_ICONS = {}
+  let siteIconsPromise = null
   function siteIconOf(url) {
     let u = null
     try { u = new URL(url) } catch (_e) { return '' }
@@ -5062,15 +5098,29 @@
     const e = SITE_ICONS[u.origin]
     return (e && e.u) || ''
   }
-  function preloadSiteIcons() {
-    if (!window.shellBridge || !window.shellBridge.iconAll) return
-    window.shellBridge.iconAll().then(m => {
-      if (!m || typeof m !== 'object') return
-      Object.assign(SITE_ICONS, m)
+  /** 全应用唯一的取数入口：并发调用共用同一次 IPC；已有数据时连 IPC 都不发。
+      解析结果就是 SITE_ICONS 本身（同一个对象引用），调用方不要再拷贝一份。 */
+  function siteIconsReady() {
+    if (Object.keys(SITE_ICONS).length) return Promise.resolve(SITE_ICONS)
+    if (siteIconsPromise) return siteIconsPromise
+    if (!window.shellBridge || !window.shellBridge.iconAll) return Promise.resolve(SITE_ICONS)
+    siteIconsPromise = window.shellBridge.iconAll().then(m => {
+      if (m && typeof m === 'object') Object.assign(SITE_ICONS, m)
+      siteIconsPromise = null
       // 缓存回来时面板可能正开着（用户按得比抓图快），就地补一次图标，不重排
-      if (palOpen) renderPal()
-    }).catch(() => {})
+      if (typeof palOpen !== 'undefined' && palOpen) renderPal()
+      return SITE_ICONS
+    }).catch(() => { siteIconsPromise = null; return SITE_ICONS })
+    return siteIconsPromise
   }
+  /** 抓图回来后把新到的那几个站点并进同一张表（书签插件的后台升级写这里，不再自存一份） */
+  function siteIconsMerge(got) {
+    if (!got || typeof got !== 'object') return 0
+    let n = 0
+    for (const k of Object.keys(got)) { SITE_ICONS[k] = got[k]; n++ }
+    return n
+  }
+  function preloadSiteIcons() { return siteIconsReady() }
 
   const PAL_RECENT_LS = 'miniarc.pal.recent'
   function palRecent() {
@@ -7099,7 +7149,7 @@
   // 那是改源码，跟改样式一样属于开发动作。
   async function rescanPlugins() {
     if (!window.shellBridge || !shellBridge.pluginsList) return showToast('当前环境不支持')
-    const r = await shellBridge.pluginsList().catch(() => null)
+    const r = await shellBridge.pluginsList({ force: true }).catch(() => null)
     if (!r || !r.ok) return showToast('读取插件目录失败')
     const fresh = []
     for (const m of r.plugins || []) {
@@ -7741,11 +7791,15 @@
       // 侧边栏快捷启动槽：壳层给容器与节奏（5×32 + 8px），内容由插件自己画。
       // 空槽时「书签」这一段整段不占位（壳层的 sbSync 按真实数量决定）。
       sidebarSlot: () => document.getElementById('sb-pins'),
-      // 站点图标（2026-10-28）：书签自带的 favicon 是 16×16，网格 40px 必糊。
-      // 主进程按站点去要真实大图（apple-touch-icon → 首页声明 → /favicon.ico），
-      // 结果落盘缓存，插件只读。抓取不带 cookie（独立会话 + credentials:omit）。
-      siteIcons: () => (window.shellBridge && window.shellBridge.iconAll)
-        ? window.shellBridge.iconAll() : Promise.resolve({}),
+      // 站点图标（2026-10-28，2026-11-05 收归一张表）：书签自带的 favicon 是 16×16，
+      // 网格 40px 必糊，主进程按站点去要真实大图并落盘缓存（抓取不带 cookie）。
+      // 插件拿到的就是壳层的 SITE_ICONS 本身 —— 以前这里又发一次 iconAll()，等于
+      // 同一份 1 MB 数据在同一个渲染进程里存两遍，现在统一走 siteIconsReady()。
+      siteIcons: () => siteIconsReady(),
+      // 同步拿这张表的引用（插件渲染时用，不能 await）
+      siteIconsTable: () => SITE_ICONS,
+      // 抓图结果并回同一张表；插件自己不再维护第二份 ICONS 字典
+      siteIconsMerge: (got) => siteIconsMerge(got),
       grabSiteIcons: (urls, force) => (window.shellBridge && window.shellBridge.iconGrab)
         ? window.shellBridge.iconGrab(urls, force) : Promise.resolve({}),
       // ===== 快捷键注册（契约 v1）=====
@@ -7836,7 +7890,8 @@
     // 光调 OpenLoom.enable 会静默失败 —— 必须先补一次注入（2026-10-22 契约 v1.1 的边界情况）
     function loadThirdPartyPlugin(id) {
       if (!window.shellBridge || !shellBridge.pluginsList) return
-      shellBridge.pluginsList().then((r) => {
+      // force：刚装上的插件目录必须是这一拍就看得见，不能吃缓存
+      shellBridge.pluginsList({ force: true }).then((r) => {
         if (!r || !r.ok) return
         injectPluginScript((r.plugins || []).find(x => x.id === id))
       }).catch(() => {})

@@ -1113,7 +1113,30 @@ function readPluginManifest(dir) {
   } catch (_e) { return null }
 }
 
-function scanInstalledPlugins() {
+// 插件清单扫描（2026-11-05 加缓存）
+// 以前每次调用都是「readdir + 每目录一次 stat + 读 manifest.json + 再一次 stat」，
+// 而壳层有四处各自调一次 plugins:list（工作台第三方清单、rescanPlugins、
+// loadThirdPartyPlugin、启动注入循环），四份结果必然完全一样。
+// 缓存签名取「目录 mtime + 每个 manifest.json 的 mtime/size」：命中只做 stat，不读盘。
+// 安装/卸载会主动清空缓存；想强制重扫（dev 改了 manifest 但 mtime 没变）就传 force。
+let pluginScanCache = null   // { sig, plugins }
+function pluginScanSig() {
+  try { fs.statSync(PLUGIN_ROOT) } catch (_e) { return 'none' }
+  let names = []
+  try { names = fs.readdirSync(PLUGIN_ROOT).sort() } catch (_e) { return 'none' }
+  const parts = []
+  for (const name of names) {
+    try {
+      const st = fs.statSync(path.join(PLUGIN_ROOT, name, 'manifest.json'))
+      parts.push(name + ':' + st.mtimeMs + ':' + st.size)
+    } catch (_e) {}
+  }
+  return parts.join('|')
+}
+
+function scanInstalledPlugins(force) {
+  const sig = pluginScanSig()
+  if (!force && pluginScanCache && pluginScanCache.sig === sig) return pluginScanCache.plugins
   const out = []
   try {
     for (const name of fs.readdirSync(PLUGIN_ROOT)) {
@@ -1128,10 +1151,15 @@ function scanInstalledPlugins() {
       out.push({ ...m, dir, installedAt: at })
     }
   } catch (_e) {}
+  pluginScanCache = { sig, plugins: out }
   return out
 }
 
-ipcMain.handle('plugins:list', () => ({ ok: true, root: PLUGIN_ROOT, plugins: scanInstalledPlugins() }))
+ipcMain.handle('plugins:list', (_e, payload) => {
+  const force = !!(payload && payload.force)
+  // 返回副本：调用方拿去就地改也不会污染缓存
+  return { ok: true, root: PLUGIN_ROOT, plugins: scanInstalledPlugins(force).slice() }
+})
 
 // 读插件源码（热载入 v1 的地基，2026-10-22）
 // 为什么不在渲染进程直接读：壳层是 file://，fetch 任意本地文件会被 origin=null 拦掉。
@@ -1193,6 +1221,7 @@ ipcMain.handle('plugins:install', async (_e, payload) => {
     const dest = path.join(PLUGIN_ROOT, m.id)
     if (fs.existsSync(dest)) fs.rmSync(dest, { recursive: true, force: true })
     fs.cpSync(src, dest, { recursive: true })
+    pluginScanCache = null
     return { ok: true, plugin: { ...m, dir: dest } }
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) }
@@ -1219,7 +1248,7 @@ ipcMain.handle('plugins:uninstall', async (_e, id) => {
   const dir = path.join(PLUGIN_ROOT, pid)
   if (path.dirname(dir) !== PLUGIN_ROOT) return { ok: false, error: '路径越界' }
   if (!fs.existsSync(dir)) return { ok: false, error: '没有安装这个插件' }
-  try { fs.rmSync(dir, { recursive: true, force: true }); return { ok: true } } catch (e) {
+  try { fs.rmSync(dir, { recursive: true, force: true }); pluginScanCache = null; return { ok: true } } catch (e) {
     return { ok: false, error: String((e && e.message) || e) }
   }
 })

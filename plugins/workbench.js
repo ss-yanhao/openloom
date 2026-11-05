@@ -96,23 +96,9 @@
     renderShare()
   }
 
-  function faviconImg(fav, title, size) {
-    if (fav) {
-      const img = document.createElement('img')
-      img.src = fav
-      img.onerror = () => {
-        const s = document.createElement('span')
-        s.textContent = (title || '?')[0]
-        s.style.cssText = 'font-weight:700;font-size:9px;width:13px;text-align:center;color:var(--ol-text-tertiary)'
-        img.replaceWith(s)
-      }
-      return img
-    }
-    const s = document.createElement('span')
-    s.textContent = (title || '?')[0]
-    s.style.cssText = 'font-weight:700;width:' + size + 'px;text-align:center;color:var(--ol-text-tertiary);font-size:10px'
-    return s
-  }
+  // （这里原来有个 faviconImg(fav, title, size)：无图标时画纯灰首字，是「首字色块」的第三份
+  //  实现，而且全文件零调用点。2026-11-05 删除 —— 需要时用壳层的
+  //  window.__olFav.paint(el, seed, px)，那是唯一一份，颜色与书签抽屉、命令面板一致。）
 
   // ===== 共享上下文：composer 上方的**一枚胶囊**（2026-10-22 yanhao 定稿）=====
   // 胶囊显示「共享 N 个标签页」，点开是勾选列表，勾选即增减（不做解绑小 ✕，不做横条）。
