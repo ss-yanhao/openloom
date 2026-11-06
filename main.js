@@ -1377,13 +1377,169 @@ function ctrlNormalizeURL(v) {
 // 导航/重渲染后引用会失效 → 抛 OL_REF_STALE，提示重新 snapshot（对齐 ego 语义）。
 
 let ctrlSnapSeq = 0
-const ctrlSnaps = new Map()      // wcId -> { id, refs: [{ref, tag, role, name, frameTreeNodeId}] }
+const ctrlSnaps = new Map()      // wcId -> { id, refs: [{ref, role, name, backendDOMNodeId, frameId}] }
 const ctrlTabOwners = new Map()  // wcId -> { owner: 'agent'|'user', since, note }
 
 function ctrlErr(code, message) {
   const e = new Error(message)
   e.error_code = code
   return e
+}
+
+// ===== CDP 层（2026-11-06）=====
+// 为什么主进程要亲自挂 DevTools：页面侧的 DOM 递归有三个绕不过去的天花板 ——
+// ① 看不见 Shadow DOM（所有现代组件库都靠它）；② dispatchEvent 合成的 MouseEvent
+//    isTrusted=false，Google 系与部分银行站点会静默拒绝；③ alert/confirm 一出，
+//    页面 JS 线程阻塞，executeJavaScript 只能超时，agent 根本不知道发生了什么。
+// CDP 三个都能解：Accessibility 域给的是浏览器自己算好的无障碍树（穿透 shadow，
+// 且带「角色 + 可读名」而不是标签名与 class）；Input 域发的是真事件；Page 域能拿到
+// javascriptDialogOpening 并从外部关掉对话框。
+//
+// 代价：每个 webContents 同时只能有一个 debugger 附着。所以这里按需 attach、
+// 用完不急着 detach（反复 attach/detach 会让 DevTools 侧反复重建会话），
+// 页面销毁时自动清掉。附着期间开真 DevTools 会失败 —— 这是可接受的取舍。
+
+const cdpSessions = new Map()   // wcId -> { wc, dialogs: [] }
+
+/** 拿（必要时建立）目标 webContents 的 CDP 会话 */
+function cdpSession(wc) {
+  if (!wc || wc.isDestroyed()) throw ctrlErr('OL_NO_TAB', '目标页面已关闭')
+  const hit = cdpSessions.get(wc.id)
+  if (hit) return hit
+  const sess = { wc, dialogs: [], waiters: [], attachedAt: Date.now() }
+  try {
+    wc.debugger.attach('1.3')
+  } catch (e) {
+    // 已经附着过（上一次没清干净）也算可用；真失败才抛
+    if (!wc.debugger.isAttached()) throw ctrlErr('OL_CDP_FAILED', '无法连接页面调试通道：' + String((e && e.message) || e))
+  }
+  // 对话框：页面里的 alert/confirm/prompt 会把 JS 线程卡住，连 AX 树都取不到。
+  // 所以这里不但要记下来，还要立刻判断「有没有人打算处理」——见 ctrlDlgPolicy。
+  wc.debugger.on('message', (_ev, method, params, sessionId) => {
+    if (method === 'Page.javascriptDialogOpening') {
+      sess.dialogs.push({ type: params.type, message: params.message, at: Date.now(), url: params.url })
+      // 唤醒所有在等「输入事件有没有触发对话框」的调用方
+      const ws = sess.waiters.splice(0)
+      for (const w of ws) { try { w() } catch (_e) {} }
+      cdpApplyDialogPolicy(wc, sess, params)
+    } else if (method === 'Page.javascriptDialogClosed') {
+      sess.dialogs.shift()
+    } else if (method === 'Inspector.detached') {
+      // 页面侧主动断开（导航到新文档极少见，但真 DevTools 抢附着时会）
+      cdpSessions.delete(wc.id)
+    }
+  })
+  wc.once('destroyed', () => cdpSessions.delete(wc.id))
+  cdpSessions.set(wc.id, sess)
+  return sess
+}
+
+/** 发一条 CDP 命令；页面被对话框卡住时给出明确错误而不是无声超时 */
+async function cdpSend(wc, method, params) {
+  const sess = cdpSession(wc)
+  if (!wc.debugger.isAttached()) throw ctrlErr('OL_CDP_FAILED', '页面调试通道已断开：重新调用一次即可重连')
+  // 对话框未处理时，浏览器会把除 handleJavaScriptDialog 之外的命令**永久挂起**
+  // （不是报错，是永远不 resolve）。所以这里必须先拦，否则 agent 只会看到一次
+  // 莫名其妙的超时，完全不知道页面在等它关对话框。
+  if (sess.dialogs.length && !/handleJavaScriptDialog/i.test(method)) {
+    const d = sess.dialogs[0]
+    throw ctrlErr('OL_DIALOG_OPEN', '页面弹出 ' + d.type + ' 对话框：「' + String(d.message || '').slice(0, 120) +
+      '」。它卡住了页面，先用 ol_dialog 处理（accept / dismiss）再继续。')
+  }
+  try {
+    return await wc.debugger.sendCommand(method, params || undefined)
+  } catch (e) {
+    throw ctrlErr('OL_CDP_FAILED', method + ' 失败：' + String((e && e.message) || e))
+  }
+}
+
+/**
+ * 发输入事件（鼠标/键盘）。
+ * 单独一套的原因：页面在输入事件里调 alert()/confirm() 时，**这条 CDP 命令自己也会挂住**
+ * —— 事件已经送达，但浏览器不再回执。如果照常 await，agent 点一下弹确认框的按钮就永远
+ * 拿不到返回。所以这里和「对话框打开」事件赛跑：先到哪个算哪个，最多等 1.2 秒。
+ * 正常点击是 10ms 级别，只有真触发对话框时才会走到这个兜底。
+ */
+async function cdpSendInput(wc, method, params) {
+  const sess = cdpSession(wc)
+  const base = sess.dialogs.length
+  const send = cdpSend(wc, method, params)
+  let timer = null
+  let waiter = null
+  const racer = new Promise((resolve) => {
+    waiter = () => { if (sess.dialogs.length > base) resolve('dialog') }
+    sess.waiters.push(waiter)
+    send.then(() => resolve('ok'), () => resolve('ok'))
+    timer = setTimeout(() => resolve('timeout'), 1200)
+  })
+  const first = await racer
+  // 无论哪个分支先到，都要把定时器和等待者摘掉 —— 不摘的话每次点击都会
+  // 留一个 1.2 秒定时器和一个已结算的闭包，长会话里会慢慢堆起来。
+  if (timer) clearTimeout(timer)
+  if (waiter) {
+    const i = sess.waiters.indexOf(waiter)
+    if (i >= 0) sess.waiters.splice(i, 1)
+  }
+  if (first === 'dialog') {
+    // 事件已送达，别让 sendCommand 的 promise 拖住调用方
+    send.catch(() => {})
+    return { interrupted: true }
+  }
+  await send
+  return { interrupted: false }
+}
+
+/** 打开 Page 域并按需开无障碍树（Accessibility.enable 幂等，重复调无副作用但会多一次往返） */
+async function cdpPrepare(wc, needA11y) {
+  const sess = cdpSession(wc)
+  if (!sess.pageReady) {
+    await cdpSend(wc, 'Page.enable')
+    sess.pageReady = true
+  }
+  if (needA11y && !sess.a11yReady) {
+    await cdpSend(wc, 'Accessibility.enable')
+    sess.a11yReady = true
+  }
+  return sess
+}
+
+// —— 对话框策略 ——
+// 默认 accept（等价于人点「确定」）：一个 agent 工具如果弹了 alert 就永久卡死，
+// 那是比多点一次「确定」糟糕得多的失败模式。confirm 的取消语义不是靠这个决定，
+// 而是靠 ol_dialog 显式传 accept:false —— 这里的自动放行只为「别把页面焊死」。
+// 注意：只有 agent 明确开启 ol_dialog 的等待模式时才不自动处理。
+function cdpApplyDialogPolicy(wc, sess, params) {
+  const policy = sess.dialogPolicy || 'auto-accept'
+  if (policy === 'manual') return            // 交给 agent 用 ol_dialog 处理
+  setTimeout(() => {
+    wc.debugger.sendCommand('Page.handleJavaScriptDialog', { accept: policy !== 'auto-dismiss' }).catch(() => {})
+  }, 0)
+}
+
+/** 列出当前挂起的对话框 */
+function cdpDialogs(wc) {
+  const sess = cdpSessions.get(wc.id)
+  return sess ? sess.dialogs.slice() : []
+}
+
+/** 处理对话框（accept / dismiss，prompt 可带 promptText） */
+async function ctrlDialog(wc, accept, promptText) {
+  const sess = cdpSession(wc)
+  const d = sess.dialogs[0]
+  const params = { accept: !!accept }
+  if (promptText != null) params.promptText = String(promptText)
+  await wc.debugger.sendCommand('Page.handleJavaScriptDialog', params).catch((e) => {
+    throw ctrlErr('OL_NO_DIALOG', '没有可处理的对话框：' + String((e && e.message) || e))
+  })
+  return { handled: true, type: d ? d.type : 'unknown', message: d ? d.message : '', accepted: !!accept }
+}
+
+/** 让指定标签切换对话框策略（auto-accept / auto-dismiss / manual） */
+function ctrlSetDialogPolicy(wc, policy) {
+  const p = ['auto-accept', 'auto-dismiss', 'manual'].indexOf(String(policy)) >= 0 ? String(policy) : 'auto-accept'
+  const sess = cdpSession(wc)
+  sess.dialogPolicy = p
+  return p
 }
 
 function ctrlOwnerOf(wc) {
@@ -1406,334 +1562,387 @@ function ctrlAssertAgent(wc, action) {
   }
 }
 
-/** 取页面内的快照探针（toString 后送进页面上下文，必须自包含） */
-function olSnapProbe(snapId, startRef, maxLines) {
-  const INTERACTIVE_TAGS = /^(A|BUTTON|INPUT|SELECT|TEXTAREA|SUMMARY)$/
-  const BLOCK_TAGS = /^(DIV|P|LI|UL|OL|SECTION|ARTICLE|TABLE|THEAD|TBODY|TR|TD|TH|FORM|H1|H2|H3|H4|H5|H6|HEADER|FOOTER|NAV|ASIDE|MAIN|FIGURE|FIGCAPTION|BLOCKQUOTE|PRE|DL|DT|DD|DETAILS|FIELDSET|BODY)$/
-  const CLICK_ROLES = /^(button|link|checkbox|radio|switch|tab|menuitem|option|combobox|searchbox|textbox|slider|spinbutton|treeitem)$/
-  const lines = []
-  const refs = []
-  let ref = startRef
-  const clean = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim()
-  const cut = (s, n) => { const t = clean(s); return t.length > n ? t.slice(0, n) + '…' : t }
-  // 换代：新快照清掉上一轮的 ref 属性
-  if (window.__olSnapId !== snapId) {
-    for (const el of document.querySelectorAll('[data-ol-ref]')) el.removeAttribute('data-ol-ref')
-    window.__olSnapId = snapId
-  }
-  const visible = (el) => {
-    const cs = getComputedStyle(el)
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false
-    const r = el.getBoundingClientRect()
-    return r.width > 1 || r.height > 1
-  }
-  const roleOf = (el) => {
-    const t = el.tagName
-    const role = el.getAttribute('role')
-    if (t === 'A') return 'link'
-    if (t === 'BUTTON') return 'button'
-    if (t === 'INPUT') {
-      const ty = (el.getAttribute('type') || 'text').toLowerCase()
-      if (ty === 'checkbox' || ty === 'radio') return ty
-      if (ty === 'submit' || ty === 'button' || ty === 'reset') return 'button'
-      return 'input:' + ty
-    }
-    if (t === 'SELECT') return 'select'
-    if (t === 'TEXTAREA') return 'textarea'
-    if (t === 'IMG') return 'img'
-    if (/^H[1-6]$/.test(t)) return 'heading'
-    return role || t.toLowerCase()
-  }
-  const descOf = (el) => {
-    const bits = []
-    const t = el.tagName
-    if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') {
-      bits.push('type=' + (el.getAttribute('type') || (t === 'INPUT' ? 'text' : t.toLowerCase())).toLowerCase())
-      if (el.name) bits.push('name=' + cut(el.name, 24))
-      if (el.placeholder) bits.push('placeholder="' + cut(el.placeholder, 60) + '"')
-      const tyAttr = (el.getAttribute('type') || t.toLowerCase()).toLowerCase()
-      if (el.value && String(el.value).length && tyAttr !== 'checkbox' && tyAttr !== 'radio') bits.push('value="' + cut(el.value, 40) + '"')
-      if (el.checked) bits.push('checked')
-      if (el.disabled) bits.push('disabled')
-    }
-    if (t === 'A') { const h = el.getAttribute('href'); if (h) bits.push('href=' + cut(h, 90)) }
-    if (t === 'IMG' && el.alt) bits.push('alt="' + cut(el.alt, 60) + '"')
-    const aria = el.getAttribute('aria-label') || el.getAttribute('title') || ''
-    if (aria) bits.push('aria="' + cut(aria, 50) + '"')
-    return bits.join(' ')
-  }
-  // 可读名：控件优先取 label 文本（checkbox/radio 的 value 恒为 on，没意义）
-  const nameOf = (el) => {
-    const t = el.tagName
-    let s = ''
-    if (t === 'INPUT') {
-      const ty = (el.getAttribute('type') || 'text').toLowerCase()
-      if (ty !== 'checkbox' && ty !== 'radio' && ty !== 'submit' && ty !== 'button' && ty !== 'reset') s = el.value || ''
-      if (!s && el.labels && el.labels.length) s = el.labels[0].innerText || ''
-      if (!s) s = el.getAttribute('aria-label') || el.placeholder || ''
-    } else {
-      s = el.innerText || el.alt || ''
-    }
-    return cut(s, 90)
-  }
-  const isInter = (e) => INTERACTIVE_TAGS.test(e.tagName) || CLICK_ROLES.test(e.getAttribute('role') || '')
-  const walk = (el) => {
-    if (lines.length >= maxLines) return
-    if (!el || el.nodeType !== 1) return
-    const t = el.tagName
-    if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|META|LINK|HEAD|PATH|SVG)$/.test(t)) return
-    if (el.getAttribute('aria-hidden') === 'true') return
-    if (!visible(el)) return
-    const role = el.getAttribute('role') || ''
-    const heading = /^H[1-6]$/.test(t)
-    const interactive = isInter(el) ||
-      el.isContentEditable === true || el.hasAttribute('onclick') || el.getAttribute('tabindex') === '0'
-    if (interactive || heading || (t === 'IMG' && el.alt)) {
-      const name = nameOf(el)
-      const d = descOf(el)
-      // 包装层折叠：只有一个交互子元素、自己没文字（如 role=menuitem 包 <a>）→ 只留里层
-      let own = ''
-      for (const n of el.childNodes) if (n.nodeType === 3) own += n.nodeValue
-      if (el.children.length === 1 && isInter(el.children[0]) && !own.replace(/\s+/g, '')) {
-        walk(el.children[0])
-        return
-      }
-      // 空标签（无文字无描述，如占位 heading）不占引用号，继续往下走
-      if (!name && !d && !/^(INPUT|SELECT|TEXTAREA)$/.test(t)) {
-        for (const c of el.children) { walk(c); if (lines.length >= maxLines) return }
-        return
-      }
-      const n = ref++
-      el.setAttribute('data-ol-ref', String(n))
-      lines.push('@' + n + ' [' + roleOf(el) + ']' + (name ? ' "' + name + '"' : '') + (d ? ' ' + d : ''))
-      refs.push({ ref: n, tag: t.toLowerCase(), role: roleOf(el), name: cut(name, 60) })
-      if (/^(INPUT|SELECT|TEXTAREA)$/.test(t)) return   // 控件内部不展开
-    } else if (!el.children.length) {
-      const txt = cut(el.textContent, 200)
-      if (txt) lines.push(txt)
-      return
-    } else {
-      // 含交互后代的容器（如 <label><input></label>、<form>）不能压平，否则控件会丢
-      const hasInteractive = el.querySelector('a,button,input,select,textarea,summary,[role],[contenteditable="true"],[contenteditable=""],[tabindex]')
-      if (!hasInteractive) {
-        let blockKids = false
-        for (const c of el.children) { if (BLOCK_TAGS.test(c.tagName)) { blockKids = true; break } }
-        if (!blockKids) {
-          const txt = cut(el.textContent, 300)
-          if (txt) lines.push(txt)
-          return
-        }
-      }
-    }
-    for (const c of el.children) {
-      walk(c)
-      if (lines.length >= maxLines) return
-    }
-  }
-  if (document.body) walk(document.body)
-  return { lines: lines, refs: refs, next: ref }
+// ===== 快照：无障碍树（2026-11-06 换代）=====
+// 上一版是在页面里递归 document.body 自己判「哪些元素可交互」。三个问题实测确认：
+//   ① Shadow DOM 完全看不见（一个含 3 个 shadow 控件的页面只输出 1 行）；
+//   ② 输出里混着标签名与 class 这类实现细节，Bing 首页 92 个控件要 9822 字符；
+//   ③ 自己判「可交互」永远比浏览器判得差 —— 自定义控件、ARIA 组合控件全凭猜。
+// 现在换成 CDP 的 Accessibility 域：浏览器本来就要为读屏软件算这棵树，
+// 穿透 shadow、角色与可读名都是规范算好的。同一页面 162 个控件只要 4662 字符。
+//
+// 引用（@N）绑定的是 backendDOMNodeId —— 不是往元素上打 data-ol-ref 属性。
+// 这一条很关键：打属性会改页面 DOM，页面自己的框架重渲染一次就抹掉了，
+// 而且和页面自己的属性空间打架；backendDOMNodeId 是浏览器内部编号，
+// 不碰 DOM，能被 DOM.getBoxModel / DOM.resolveNode 直接消费。
+
+// 这些角色是结构噪声：读屏软件会跳过，agent 也不需要
+const AX_SKIP_ROLES = new Set([
+  'none', 'generic', 'StaticText', 'InlineTextBox', 'LineBreak', 'paragraph',
+  'RootWebArea', 'Ignored', 'Splitter', 'LineBreak',
+])
+
+// 这些角色才值得给引用号（能点、能填、能读）。
+// 其余角色照样出现在树里，只是不带 @N —— 它们的价值是「说明结构」，
+// 比如 role=list / navigation / form 告诉你这一堆控件属于同一组。
+const AX_REF_ROLES = new Set([
+  'button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox',
+  'menuitemradio', 'option', 'combobox', 'listbox', 'searchbox', 'textbox', 'slider',
+  'spinbutton', 'treeitem', 'gridcell', 'columnheader', 'rowheader', 'heading', 'image',
+  'disclosuretriangle', 'popupbutton', 'togglebutton',
+])
+
+/** 从 AX 节点上读一个属性（properties 是 [{name, value:{value}}]） */
+function axProp(node, name) {
+  const p = (node.properties || []).find((x) => x && x.name === name)
+  if (!p || !p.value) return undefined
+  return p.value.value
 }
 
-/** 列出目标 webContents 的全部 frame（含 iframe，主 frame 在首位） */
-function ctrlFrames(wc) {
+/** 把 AX 节点压成一行文本；不需要的返回 '' */
+function axLine(node) {
+  const role = node.role && node.role.value
+  if (!role || AX_SKIP_ROLES.has(role)) return ''
+  if (node.ignored) return ''
+  const name = String((node.name && node.name.value) || '').replace(/\s+/g, ' ').trim()
+  const desc = String((node.description && node.description.value) || '').replace(/\s+/g, ' ').trim()
+  // 没有名字的容器（role=list / navigation / form）只保留角色，用来说明结构
+  if (!name && !desc) return role === 'generic' ? '' : '[' + role + ']'
+  const bits = ['[' + role + ']']
+  if (name) bits.push('"' + (name.length > 90 ? name.slice(0, 90) + '…' : name) + '"')
+  if (desc && desc !== name) bits.push('(' + (desc.length > 60 ? desc.slice(0, 60) + '…' : desc) + ')')
+  // 状态只报「影响操作」的那几个，别把整份 properties 倒出来
+  const val = node.value && node.value.value
+  if (val != null && String(val) !== '' && String(val) !== name) bits.push('value="' + String(val).slice(0, 40) + '"')
+  if (axProp(node, 'disabled')) bits.push('disabled')
+  if (axProp(node, 'checked') === true || axProp(node, 'checked') === 'true') bits.push('checked')
+  if (axProp(node, 'expanded') === false || axProp(node, 'expanded') === 'false') bits.push('collapsed')
+  if (axProp(node, 'required')) bits.push('required')
+  if (axProp(node, 'invalid') && axProp(node, 'invalid') !== 'false') bits.push('invalid')
+  if (axProp(node, 'focused')) bits.push('focused')
+  if (axProp(node, 'selected')) bits.push('selected')
+  return bits.join(' ')
+}
+
+/** 取一棵 frame 的完整 AX 树（含 shadow DOM） */
+async function cdpAxTree(wc, frameId) {
+  const params = frameId ? { frameId } : undefined
+  const r = await cdpSend(wc, 'Accessibility.getFullAXTree', params)
+  return (r && r.nodes) || []
+}
+
+/** 取全部 frame id（主 frame 在前）；用于逐 frame 取树 */
+async function cdpFrameIds(wc) {
+  await cdpPrepare(wc, false)
+  const r = await cdpSend(wc, 'Page.getFrameTree')
   const out = []
-  const walk = (f) => {
-    try { out.push(f) } catch (_e) { return }
-    let kids = []
-    try { kids = Array.from(f.frames || []) } catch (_e) { kids = [] }
-    for (const c of kids) { try { walk(c) } catch (_e) {} }
+  const walk = (ft) => {
+    if (!ft) return
+    if (ft.frame && ft.frame.id) out.push({ id: ft.frame.id, url: (ft.frame.url || '').slice(0, 120) })
+    for (const c of (ft.childFrames || [])) walk(c)
   }
-  try { walk(wc.mainFrame) } catch (_e) {}
+  walk(r && r.frameTree)
   return out
 }
 
-function ctrlFrameByNodeId(wc, nodeId) {
-  const hit = ctrlFrames(wc).find((f) => {
-    try { return f.frameTreeNodeId === nodeId } catch (_e) { return false }
-  })
-  return hit || null
-}
-
-/** 生成快照：多 frame 合并编号，返回结构化文本 + 引用表 */
+/**
+ * 生成快照：逐 frame 取 AX 树 → 合并编号 → 文本 + 引用表。
+ * 逐 frame 是必须的：Accessibility.getFullAXTree 不带 frameId 只回主 frame，
+ * iframe 里的控件一个都拿不到（实测 childFrame 里的按钮在主 frame 树里数量为 0）。
+ */
 async function ctrlSnapshotData(wc, opts) {
   const o = opts || {}
   ctrlAssertAgent(wc, '页面快照')
   const maxLines = Math.max(20, Math.min(Number(o.maxLines) || 200, 800))
+  await cdpPrepare(wc, true)
   const snapId = 'ol-' + Date.now().toString(36) + '-' + (++ctrlSnapSeq)
   let url = '', title = ''
   try { url = wc.getURL(); title = wc.getTitle() } catch (_e) {}
-  const lines = ['Page: ' + (title || '(untitled)'), 'URL: ' + url]
+
+  const frames = await cdpFrameIds(wc)
+  // 没有标题的页面（data: URL、空白页）getTitle() 会原样回 URL —— 那串能有几千字符，
+  // 直接塞进快照等于让 agent 为一行噪声付 token。标题只留短的一份。
+  const shownTitle = (!title || title === url || title.length > 120) ? '(untitled)' : title
+  const shownUrl = url.length > 300 ? url.slice(0, 300) + '…' : url
+  const lines = ['Page: ' + shownTitle, 'URL: ' + shownUrl]
   const refs = []
-  let next = 1
-  const frames = ctrlFrames(wc)
-  for (let i = 0; i < frames.length && lines.length < maxLines; i++) {
-    const f = frames[i]
-    let fUrl = ''
-    try { fUrl = f.url } catch (_e) { fUrl = '' }
-    if (i > 0) lines.push('', '── frame: ' + (fUrl || '(inline)') + ' ──')
-    const budget = Math.max(10, maxLines - lines.length)
-    let res = null
-    try {
-      res = await f.executeJavaScript('(' + olSnapProbe.toString() + ')(' +
-        JSON.stringify(snapId) + ',' + next + ',' + budget + ')', true)
-    } catch (_e) { continue }   // 跨域 detached / 已销毁 frame：跳过
-    if (!res || !Array.isArray(res.lines)) continue
-    for (const r of res.refs || []) {
-      refs.push(Object.assign({}, r, { frameTreeNodeId: (() => { try { return f.frameTreeNodeId } catch (_e) { return 0 } })() }))
+  let ref = 1
+
+  for (let fi = 0; fi < frames.length; fi++) {
+    const f = frames[fi]
+    if (lines.length >= maxLines) break
+    let nodes = []
+    try { nodes = await cdpAxTree(wc, fi === 0 ? null : f.id) } catch (_e) { continue }
+    if (fi > 0) lines.push('', '── frame: ' + (f.url || '(inline)') + ' ──')
+    for (const n of nodes) {
+      if (lines.length >= maxLines) break
+      const role = n.role && n.role.value
+      if (!role || AX_SKIP_ROLES.has(role) || n.ignored) continue
+      const line = axLine(n)
+      if (!line) continue
+      // 只有值得操作的节点才拿引用号；纯结构节点照常输出，不带 @N
+      if (AX_REF_ROLES.has(role) && n.backendDOMNodeId) {
+        const r = ref++
+        refs.push({
+          ref: r,
+          role: role,
+          name: String((n.name && n.name.value) || '').replace(/\s+/g, ' ').trim().slice(0, 90),
+          backendDOMNodeId: n.backendDOMNodeId,
+          frameId: f.id,
+        })
+        lines.push('@' + r + ' ' + line)
+      } else {
+        lines.push('  ' + line)
+      }
     }
-    for (const ln of res.lines) lines.push(ln)
-    next = Number(res.next) || next
   }
+
   const truncated = lines.length >= maxLines
   if (truncated) lines.push('', '…（已截断：还有内容未列出，可用 maxLines 调大或滚到目标区域再快照）')
-  const reg = { id: snapId, refs, ts: Date.now() }
-  ctrlSnaps.set(wc.id, reg)
-  return { id: snapId, url, title, frames: frames.length, refs: refs.length, truncated, text: lines.join('\n') }
+  ctrlSnaps.set(wc.id, { id: snapId, refs: refs, ts: Date.now() })
+  return {
+    id: snapId, url, title, frames: frames.length, refs: refs.length,
+    truncated, text: lines.join('\n'), snapRefs: refs,
+  }
 }
 
-/** 按 @N 取引用记录（含所属 frame） */
+/** 按 @N 取引用记录 */
 function ctrlResolveRef(wc, ref) {
   const reg = ctrlSnaps.get(wc.id)
   if (!reg) throw ctrlErr('OL_NEED_SNAPSHOT', '还没有快照：先调用 snapshot() 拿到 @N 引用')
   const key = String(ref == null ? '' : ref).replace(/^@/, '')
   const hit = reg.refs.find((r) => String(r.ref) === key)
   if (!hit) throw ctrlErr('OL_REF_STALE', '引用 @' + key + ' 不在本次快照里：页面可能已变化，请重新 snapshot()')
-  const frame = ctrlFrameByNodeId(wc, hit.frameTreeNodeId)
-  if (!frame) throw ctrlErr('OL_REF_STALE', '引用 @' + key + ' 所在 frame 已卸载，请重新 snapshot()')
-  return { ref: hit.ref, frame, meta: hit }
+  return hit
 }
 
-async function ctrlFrameRun(frame, fn, ...args) {
-  const call = '(' + fn.toString() + ')(' + args.map((a) => JSON.stringify(a === undefined ? null : a)).join(',') + ')'
+/**
+ * 引用还活着吗？死了就按「角色 + 可读名」在最新 AX 树里自愈重找。
+ * 这一条是这版最省往返的设计：页面重渲染一次并不会改变「那个叫 Sign in 的按钮」，
+ * 但 backendDOMNodeId 会变。要求 agent 整页重来，是把浏览器内部实现细节
+ * 泄漏到了使用成本上。
+ */
+async function ctrlResolveRefLive(wc, ref) {
+  const hit = ctrlResolveRef(wc, ref)
+  const alive = await cdpNodeAlive(wc, hit.backendDOMNodeId)
+  if (alive) return hit
+  // 自愈：重新取一次树，按 role + name 找
+  const frames = await cdpFrameIds(wc)
+  const matches = []
+  for (const f of frames) {
+    let nodes = []
+    try { nodes = await cdpAxTree(wc, f.id === frames[0].id ? null : f.id) } catch (_e) { continue }
+    for (const n of nodes) {
+      const role = n.role && n.role.value
+      if (role !== hit.role || !n.backendDOMNodeId) continue
+      const nm = String((n.name && n.name.value) || '').replace(/\s+/g, ' ').trim().slice(0, 90)
+      if (nm !== hit.name) continue
+      matches.push({ ref: hit.ref, role: role, name: nm, backendDOMNodeId: n.backendDOMNodeId, frameId: f.id })
+    }
+  }
+  if (matches.length === 1) {
+    const reg = ctrlSnaps.get(wc.id)
+    const i = reg ? reg.refs.findIndex((r) => String(r.ref) === String(hit.ref)) : -1
+    if (i >= 0) reg.refs[i] = matches[0]
+    return matches[0]
+  }
+  throw ctrlErr('OL_REF_STALE', '引用 @' + String(ref).replace(/^@/, '') +
+    '（' + hit.role + (hit.name ? ' "' + hit.name + '"' : '') + '）已失效' +
+    (matches.length > 1 ? '：页面上有 ' + matches.length + ' 个同名同类元素，无法确定是哪一个' : '') +
+    ' —— 请重新 snapshot()')
+}
+
+/** backendDOMNodeId 现在还指向一个活着的、可见的元素吗 */
+async function cdpNodeAlive(wc, backendDOMNodeId) {
+  if (!backendDOMNodeId) return false
   try {
-    return await frame.executeJavaScript(call, true)
-  } catch (e) {
-    throw ctrlErr('OL_REF_STALE', '引用的目标已失效（页面可能已跳转或重渲染）：请重新 snapshot()')
+    const q = await cdpSend(wc, 'DOM.getContentQuads', { backendNodeId: backendDOMNodeId })
+    const quads = (q && q.quads) || []
+    return quads.length > 0
+  } catch (_e) {
+    return false   // 节点已从 DOM 里消失，CDP 会报 "Could not find node with given id"
   }
 }
 
-/** 统一寻址：@N / 纯数字 → 快照引用；其他字符串 → 当 CSS 选择器（走主 frame） */
-function ctrlTarget(wc, ref) {
-  const s = String(ref == null ? '' : ref).trim()
+/** 按引用/选择器拿到 backendDOMNodeId（CSS 选择器走主 frame，兼容老用法） */
+async function cdpBackendOf(wc, target) {
+  const s = String(target == null ? '' : target).trim()
   if (/^@?\d+$/.test(s)) {
-    const hit = ctrlResolveRef(wc, s)
-    return { sel: '[data-ol-ref="' + hit.meta.ref + '"]', frame: hit.frame, label: '@' + hit.meta.ref, meta: hit.meta }
+    const hit = await ctrlResolveRefLive(wc, s)
+    return { backendDOMNodeId: hit.backendDOMNodeId, label: '@' + hit.ref, meta: hit }
   }
   if (!s) throw ctrlErr('OL_BAD_TARGET', '缺少目标：传 @N 引用或 CSS 选择器')
-  const frame = ctrlFrames(wc)[0]
-  if (!frame) throw ctrlErr('OL_NO_TAB', '没有可用页面')
-  return { sel: s, frame, label: s, meta: null }
-}
-
-function olClickProbe(sel) {
-  const el = document.querySelector(sel)
-  if (!el) return { ok: false, reason: 'not-found' }
-  el.scrollIntoView({ block: 'center', inline: 'center' })
-  const r = el.getBoundingClientRect()
-  const x = r.left + r.width / 2
-  const y = r.top + r.height / 2
-  // checkbox/radio 只走原生 click：再手动派发一次 click 会二次切换，等于没勾
-  if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) {
-    try { el.click() } catch (_e) {}
-    return { ok: true, x: x, y: y, label: String(el.getAttribute('aria-label') || '').slice(0, 60) }
-  }
-  const base = { bubbles: true, cancelable: true, view: window, button: 0, clientX: x, clientY: y }
-  const fire = (type) => {
-    try {
-      const Ctor = type.indexOf('pointer') === 0 ? PointerEvent : MouseEvent
-      el.dispatchEvent(new Ctor(type, base))
-    } catch (_e) {}
-  }
-  ;['pointerover', 'mouseover', 'pointermove', 'mousemove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(fire)
-  return { ok: true, x: x, y: y, label: String(el.innerText || el.value || el.getAttribute('aria-label') || '').slice(0, 60) }
-}
-
-function olFillProbe(sel, value, submit) {
-  const el = document.querySelector(sel)
-  if (!el) return { ok: false, reason: 'not-found' }
-  el.scrollIntoView({ block: 'center' })
-  if (el.isContentEditable) {
-    el.focus()
-    el.textContent = String(value)
-    el.dispatchEvent(new InputEvent('input', { bubbles: true, data: String(value) }))
-    return { ok: true, kind: 'editable' }
-  }
-  el.focus()
-  const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
+  await cdpSend(wc, 'DOM.enable')
+  // 选择器只在主 frame 里查：document.querySelector 本来也不跨 frame，
+  // 想要跨 frame 必须走 @N（那是 AX 树给的，逐 frame 都在）
+  const doc = await cdpSend(wc, 'DOM.getDocument', { depth: 0 })
+  let node = null
   try {
-    if (desc && desc.set) desc.set.call(el, String(value)); else el.value = String(value)
-  } catch (_e) { el.value = String(value) }
-  el.dispatchEvent(new Event('input', { bubbles: true }))
-  el.dispatchEvent(new Event('change', { bubbles: true }))
-  if (submit && el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit()
-  return { ok: true, kind: String(el.tagName).toLowerCase(), value: String(el.value || '').slice(0, 80) }
+    const r = await cdpSend(wc, 'DOM.querySelector', { nodeId: doc.root.nodeId, selector: s })
+    if (r && r.nodeId) node = r
+  } catch (_e) { node = null }
+  if (!node) throw ctrlErr('OL_NOT_FOUND', '页面上找不到 ' + JSON.stringify(s) + '（CSS 选择器只在主 frame 里查；@N 才能跨 frame）')
+  const d = await cdpSend(wc, 'DOM.describeNode', { nodeId: node.nodeId })
+  return { backendDOMNodeId: d.node.backendNodeId, label: s, meta: null }
 }
 
-function olFocusProbe(sel) {
-  const el = document.querySelector(sel)
-  if (!el) return { ok: false }
-  el.scrollIntoView({ block: 'center' })
-  try { el.focus() } catch (_e) {}
-  return { ok: true }
+/** 元素中心点（主 frame 视口坐标 —— iframe 内节点由 DOM.getBoxModel 换算好） */
+async function cdpCenterOf(wc, backendDOMNodeId) {
+  await cdpSend(wc, 'DOM.enable')
+  const q = await cdpSend(wc, 'DOM.getContentQuads', { backendNodeId: backendDOMNodeId })
+  const quads = (q && q.quads) || []
+  if (!quads.length) throw ctrlErr('OL_REF_STALE', '引用的目标不在屏幕上（可能已隐藏或滚出视口）')
+  const quad = quads[0]
+  return { x: (quad[0] + quad[4]) / 2, y: (quad[1] + quad[5]) / 2, quad: quad }
 }
 
-function olTextProbe(sel) {
-  const el = sel == null ? document.body : document.querySelector(sel)
-  if (!el) return ''
-  return String(el.innerText || el.textContent || '').slice(0, 8000)
+/** 把元素滚到视口中央再返回中心点（避免点击落在被裁掉的区域） */
+async function cdpScrollAndCenter(wc, backendDOMNodeId) {
+  await cdpSend(wc, 'DOM.enable')
+  try {
+    await cdpSend(wc, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: backendDOMNodeId })
+  } catch (_e) { /* 已经在视口里时这条会报错，忽略 */ }
+  return cdpCenterOf(wc, backendDOMNodeId)
 }
 
-function olWaitProbe(cond) {
-  try { if (document.querySelector(cond)) return true } catch (_e) {}
-  const txt = document.body ? String(document.body.innerText || '') : ''
-  return txt.indexOf(String(cond)) !== -1
-}
-
+/** 点击：CDP 真事件（isTrusted=true）。合成事件在 Google 系与部分银行站点会被静默拒绝 */
 async function ctrlClick(wc, ref) {
   ctrlAssertAgent(wc, '点击')
-  const t = ctrlTarget(wc, ref)
-  const r = await ctrlFrameRun(t.frame, olClickProbe, t.sel)
-  if (!r || !r.ok) throw ctrlErr('OL_REF_STALE', '点击失败：' + t.label + ' 已不在页面上（页面变了就重新 snapshot）')
-  return { clicked: t.label, role: t.meta ? t.meta.role : null, name: t.meta ? t.meta.name : (r.label || '') }
+  const t = await cdpBackendOf(wc, ref)
+  const pos = await cdpScrollAndCenter(wc, t.backendDOMNodeId)
+  // 用鼠标事件序列而不是 Input.dispatchMouseEvent 的 clickCount 技巧：
+  // mousePressed/mouseReleased 各一次，浏览器自己合成 click —— 这样 hover、
+  // :active、pointerdown 各个状态都会正常走一遍。
+  await cdpSendInput(wc, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: pos.x, y: pos.y, button: 'none' })
+  await cdpSendInput(wc, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: pos.x, y: pos.y, button: 'left', clickCount: 1 })
+  await cdpSendInput(wc, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: pos.x, y: pos.y, button: 'left', clickCount: 1 })
+  // 点出来的对话框：自动策略通常是「直接确认」，但 agent 得知道它发生过 ——
+  // 否则页面莫名其妙跳转/清空，看起来像点错了。
+  const dlg = cdpDialogs(wc)[0]
+  return {
+    clicked: t.label,
+    role: t.meta ? t.meta.role : null,
+    name: t.meta ? t.meta.name : '',
+    trusted: true,
+    at: { x: Math.round(pos.x), y: Math.round(pos.y) },
+    dialog: dlg ? { type: dlg.type, message: String(dlg.message || '').slice(0, 200) } : null,
+  }
 }
 
+/** 填写：先把焦点点进去（有些站点只在真实 focus 后才渲染输入框），再 Input.insertText */
 async function ctrlFill(wc, ref, value, submit) {
   ctrlAssertAgent(wc, '填写')
-  const t = ctrlTarget(wc, ref)
-  const r = await ctrlFrameRun(t.frame, olFillProbe, t.sel, String(value == null ? '' : value), !!submit)
-  if (!r || !r.ok) throw ctrlErr('OL_REF_STALE', '填写失败：' + t.label + ' 已不在页面上')
-  return { filled: t.label, role: t.meta ? t.meta.role : null, value: r.value || null }
+  const t = await cdpBackendOf(wc, ref)
+  const text = String(value == null ? '' : value)
+  const pos = await cdpScrollAndCenter(wc, t.backendDOMNodeId)
+  // 先点一下：让页面自己把焦点放进去。直接 focus() 在自定义控件里常常无效
+  await cdpSendInput(wc, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: pos.x, y: pos.y, button: 'left', clickCount: 1 })
+  await cdpSendInput(wc, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: pos.x, y: pos.y, button: 'left', clickCount: 1 })
+  // 清空原值：不能靠「⌘A + Backspace」—— modifiers:4 在 macOS 上不是 Command，
+  // 实测选不中任何东西，结果新值被拼在老值后面（"PREEXISTING" 变 "PREEXISTINGNEW"）。
+  // CDP 的 commands:['selectAll'] 是编辑命令，跨平台语义一致，不依赖修饰键映射。
+  await cdpSendInput(wc, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', code: 'KeyA', commands: ['selectAll'] })
+  await cdpSendInput(wc, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'a', code: 'KeyA' })
+  await cdpSendInput(wc, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 })
+  await cdpSendInput(wc, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 })
+  if (text) {
+    // insertText 走的是「输入法提交」这条路径，中文不会被当成一串独立的按键
+    await cdpSendInput(wc, 'Input.insertText', { text: text })
+  }
+  if (submit) {
+    await cdpSendInput(wc, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' })
+    await cdpSendInput(wc, 'Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+  }
+  return {
+    filled: t.label,
+    role: t.meta ? t.meta.role : null,
+    value: text,
+    trusted: true,
+    submitted: !!submit,
+  }
 }
 
+/** 按键：焦点给到目标（有的话），然后发真键盘事件 */
 async function ctrlPress(wc, ref, key) {
   ctrlAssertAgent(wc, '按键')
   if (ref != null && String(ref) !== '') {
-    const t = ctrlTarget(wc, ref)
-    await ctrlFrameRun(t.frame, olFocusProbe, t.sel)
+    const t = await cdpBackendOf(wc, ref)
+    const pos = await cdpScrollAndCenter(wc, t.backendDOMNodeId)
+    await cdpSendInput(wc, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: pos.x, y: pos.y, button: 'left', clickCount: 1 })
+    await cdpSendInput(wc, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: pos.x, y: pos.y, button: 'left', clickCount: 1 })
   }
-  const map = { Enter: 'Return', Return: 'Return', Esc: 'Escape', Up: 'Up', Down: 'Down', Left: 'Left', Right: 'Right' }
-  const keyCode = map[key] || String(key || 'Return')
-  wc.sendInputEvent({ type: 'keyDown', keyCode })
-  if (keyCode !== 'Return' && keyCode !== 'Tab' && keyCode !== 'Escape') wc.sendInputEvent({ type: 'char', keyCode })
-  wc.sendInputEvent({ type: 'keyUp', keyCode })
-  return { pressed: keyCode }
+  const m = CDP_KEYS[String(key || 'Enter')] || CDP_KEYS.Enter
+  await cdpSendInput(wc, 'Input.dispatchKeyEvent', Object.assign({ type: 'keyDown' }, m))
+  await cdpSendInput(wc, 'Input.dispatchKeyEvent', Object.assign({ type: 'keyUp' }, m))
+  return { pressed: String(key || 'Enter'), trusted: true }
 }
 
+/** CDP 需要的键描述（key / code / windowsVirtualKeyCode） */
+const CDP_KEYS = {
+  Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' },
+  Return: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r' },
+  Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 },
+  Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 },
+  Esc: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 },
+  Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 },
+  Delete: { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46, nativeVirtualKeyCode: 46 },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38, nativeVirtualKeyCode: 38 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40, nativeVirtualKeyCode: 40 },
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37, nativeVirtualKeyCode: 37 },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39, nativeVirtualKeyCode: 39 },
+  Up: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38, nativeVirtualKeyCode: 38 },
+  Down: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40, nativeVirtualKeyCode: 40 },
+  Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32, text: ' ' },
+}
+
+/** 读取目标文本（@N 与 CSS 选择器都走 CDP；空目标读整页正文） */
+async function ctrlText(wc, ref) {
+  ctrlAssertAgent(wc, '读文本')
+  if (ref == null || String(ref).trim() === '') {
+    const r = await cdpSend(wc, 'Runtime.evaluate', {
+      expression: '(document.body && document.body.innerText || "").slice(0, 8000)',
+      returnByValue: true,
+    })
+    return String((r && r.result && r.result.value) || '')
+  }
+  const t = await cdpBackendOf(wc, ref)
+  const obj = await cdpSend(wc, 'DOM.resolveNode', { backendNodeId: t.backendDOMNodeId })
+  const r = await cdpSend(wc, 'Runtime.callFunctionOn', {
+    objectId: obj.object.objectId,
+    functionDeclaration: 'function(){ return String(this.innerText || this.textContent || this.value || "").slice(0, 8000) }',
+    returnByValue: true,
+  })
+  const val = String((r && r.result && r.result.value) || '')
+  if (val) return val
+  // shadow 里的自定义控件 innerText 常常是空的（文字由组件自己画），
+  // 这时候退回无障碍名 —— 那本来就是 agent 想读的东西
+  if (t.meta && t.meta.name) return t.meta.name
+  const d = await cdpSend(wc, 'DOM.describeNode', { backendNodeId: t.backendDOMNodeId })
+  const nm = (d && d.node && d.node.nodeName) || ''
+  return nm ? '(' + nm.toLowerCase() + ' 无可读文本)' : ''
+}
+
+/** 等页面出现某条件（选择器或文本）。先用 CDP 求值，比逐次 executeJavaScript 稳 */
 async function ctrlWaitFor(wc, cond, opts) {
   ctrlAssertAgent(wc, '等待页面')
   const o = opts || {}
   const timeout = Math.min(Number(o.timeout) || 15000, 120000)
   const interval = Math.max(100, Number(o.interval) || 250)
-  const frame = ctrlFrames(wc)[0]
-  if (!frame) throw ctrlErr('OL_NO_TAB', '没有可用页面')
+  const c = String(cond)
   const deadline = Date.now() + timeout
   while (Date.now() < deadline) {
     let ok = false
-    try { ok = await frame.executeJavaScript('(' + olWaitProbe.toString() + ')(' + JSON.stringify(String(cond)) + ')', true) } catch (_e) {}
-    if (ok) return { matched: String(cond), ms: timeout - (deadline - Date.now()) }
+    try {
+      const r = await cdpSend(wc, 'Runtime.evaluate', {
+        expression: '(function(){var s=' + JSON.stringify(c) + ';try{if(document.querySelector(s))return true}catch(e){}' +
+          'var t=document.body?String(document.body.innerText||""):"";return t.indexOf(s)!==-1})()',
+        returnByValue: true,
+      })
+      ok = !!(r && r.result && r.result.value)
+    } catch (_e) { /* 导航中：下一轮再试 */ }
+    if (ok) return { matched: c, ms: timeout - (deadline - Date.now()) }
     await new Promise((r) => setTimeout(r, interval))
   }
-  throw ctrlErr('OL_TIMEOUT', '等待超时（' + timeout + 'ms）：页面里没出现 ' + JSON.stringify(String(cond)))
+  throw ctrlErr('OL_TIMEOUT', '等待超时（' + timeout + 'ms）：页面里没出现 ' + JSON.stringify(c))
 }
 
 /** /run 批处理的 helper 面：全部在主进程实现，脚本里直接当函数用 */
@@ -1744,15 +1953,7 @@ function ctrlRunHelpers(wc, logs) {
     click: (ref) => ctrlClick(wc, ref),
     fill: (ref, value, submit) => ctrlFill(wc, ref, value, submit),
     press: (ref, key) => ctrlPress(wc, ref, key),
-    text: async (ref) => {
-      ctrlAssertAgent(wc, '读文本')
-      if (ref == null || ref === '') {
-        const frame = ctrlFrames(wc)[0]
-        return frame ? frame.executeJavaScript('(' + olTextProbe.toString() + ')(null)', true) : ''
-      }
-      const t = ctrlTarget(wc, ref)
-      return ctrlFrameRun(t.frame, olTextProbe, t.sel)
-    },
+    text: (ref) => ctrlText(wc, ref),
     evalJs: (code) => {
       ctrlAssertAgent(wc, '页面脚本')
       return wc.executeJavaScript(String(code), true)
@@ -1775,6 +1976,8 @@ function ctrlRunHelpers(wc, logs) {
     },
     wait: (ms) => new Promise((r) => setTimeout(r, Math.min(Math.max(Number(ms) || 0, 0), 30000))),
     waitFor: (cond, opts) => ctrlWaitFor(wc, cond, opts),
+    dialog: (accept, promptText) => ctrlDialog(wc, accept, promptText),
+    dialogs: () => cdpDialogs(wc),
     tabs: () => ctrlTabs(),
     log: (...args) => { logs.push(args.map((a) => (typeof a === 'string' ? a : safe(a))).join(' ')) },
   }
@@ -1840,12 +2043,12 @@ async function mcpToolDefs() {
     },
     {
       name: 'ol_snapshot',
-      description: '把当前页面压成带 @N 引用的结构化文本（含 iframe、过滤隐藏/装饰元素），比读 HTML 省大量 token。返回的 @N 可直接用于 ol_click / ol_fill / ol_text。页面跳转或重渲染后旧引用失效，需重新快照。',
+      description: '把当前页面压成带 @N 引用的结构化文本，来源是浏览器的无障碍树（穿透 Shadow DOM、含全部 iframe、只保留「角色 + 可读名 + 影响操作的状态」），比读 HTML 省一半以上 token 且信息更全。返回的 @N 可直接用于 ol_click / ol_fill / ol_text。引用失效会自动按「角色 + 名字」重找；实在找不到才要求重新快照。',
       inputSchema: { type: 'object', properties: { tabId, maxLines: { type: 'number', description: '最多多少行，默认 200，上限 800' } }, additionalProperties: false },
     },
     {
       name: 'ol_run',
-      description: '⭐ 首选：一次请求跑完整段多步 JS。脚本内直接可用 helper（全部 async，需要 await）：snapshot() / click(target) / fill(target,value,submit?) / press(target,key) / text(target?) / waitFor(cond,{timeout}) / wait(ms) / nav(url) / back() / reload() / evalJs(code) / tabs() / log(...)。用 return 返回结果。示例：`const s = await snapshot(); await click("@3"); await waitFor("#done"); return await text("#done")`',
+      description: '⭐ 首选：一次请求跑完整段多步 JS。脚本内直接可用 helper（全部 async，需要 await）：snapshot() / click(target) / fill(target,value,submit?) / press(target,key) / text(target?) / waitFor(cond,{timeout}) / wait(ms) / dialog(accept?,promptText?) / dialogs() / nav(url) / back() / reload() / evalJs(code) / tabs() / log(...)。用 return 返回结果。示例：`const s = await snapshot(); await click("@3"); await waitFor("#done"); return await text("#done")`',
       inputSchema: { type: 'object', properties: { code: { type: 'string', description: '脚本体（AsyncFunction 的函数体，用 return 返回结果）' }, tabId }, required: ['code'], additionalProperties: false },
     },
     {
@@ -1860,18 +2063,32 @@ async function mcpToolDefs() {
     },
     {
       name: 'ol_click',
-      description: '点击元素（@N 引用或 CSS 选择器）。走合成事件，普通站点够用；校验 isTrusted 的站点（Google 系）可能无效。',
+      description: '点击元素（@N 引用或 CSS 选择器，@N 可跨 iframe）。发的是浏览器级真实鼠标事件（isTrusted=true），Google 系等校验可信事件的站点同样生效。点击前会自动把元素滚进视口。',
       inputSchema: { type: 'object', properties: { target, tabId }, required: ['target'], additionalProperties: false },
     },
     {
       name: 'ol_fill',
-      description: '给输入框/文本域填值（@N 引用或 CSS 选择器），会派发 input/change 事件以便前端框架感知。submit=true 时填完直接回车提交。',
+      description: '给输入框/文本域填值（@N 引用或 CSS 选择器）。会先点进输入框拿到真实焦点、清空原值，再走输入法提交路径写入 —— 中文不会被拆成独立按键，前端框架也按真人输入接收。submit=true 时填完直接回车提交。',
       inputSchema: { type: 'object', properties: { target, value: { type: 'string', description: '要填入的文本' }, submit: { type: 'boolean', description: '填完是否回车提交，默认 false' }, tabId }, required: ['target', 'value'], additionalProperties: false },
     },
     {
       name: 'ol_text',
-      description: '读文本：给 target 读该元素 innerText，不给 target 读整页正文（截断 8000 字符）。',
+      description: '读文本：给 target 读该元素可见文本（Shadow DOM 里的自定义控件若自身没有文本，会退回它的无障碍名），不给 target 读整页正文。截断 8000 字符。',
       inputSchema: { type: 'object', properties: { target, tabId }, additionalProperties: false },
+    },
+    {
+      name: 'ol_dialog',
+      description: '查看并处理页面弹出的 alert / confirm / prompt 对话框。这类对话框会卡住整个页面（连快照都取不到），默认策略是自动确认；需要「看到内容再决定」时先调用本工具查看，显式传 accept=true/false 处理。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          accept: { type: 'boolean', description: 'true=确认、false=取消；不传则只查看当前对话框而不处理' },
+          promptText: { type: 'string', description: 'prompt 对话框要填入的文本' },
+          policy: { type: 'string', enum: ['auto-accept', 'auto-dismiss', 'manual'], description: '设置本标签后续对话框的默认处理方式；manual 表示交给 agent 显式处理' },
+          tabId,
+        },
+        additionalProperties: false,
+      },
     },
     {
       name: 'ol_eval',
@@ -1959,7 +2176,9 @@ async function mcpCallTool(name, a) {
       const wc = needTab()
       if (!a.target) return { content: [{ type: 'text', text: '✗ 缺少 target（@N 或 CSS 选择器）' }], isError: true }
       const r = await ctrlClick(wc, a.target)
-      return mcpText('✓ 已点击 ' + (r.clicked || a.target) + (r.name ? ' 「' + r.name + '」' : ''), { structuredContent: { ok: true, clicked: r.clicked, role: r.role, name: r.name || '' } })
+      const dnote = r.dialog ? '（页面弹出 ' + r.dialog.type + '：「' + r.dialog.message + '」）' : ''
+      return mcpText('✓ 已点击 ' + (r.clicked || a.target) + (r.name ? ' 「' + r.name + '」' : '') + dnote,
+        { structuredContent: { ok: true, clicked: r.clicked, role: r.role, name: r.name || '', dialog: r.dialog || null } })
     }
     case 'ol_fill': {
       const wc = needTab()
@@ -1969,16 +2188,26 @@ async function mcpCallTool(name, a) {
     }
     case 'ol_text': {
       const wc = needTab()
-      ctrlAssertAgent(wc, '读文本')
-      let txt = ''
-      if (a.target == null || a.target === '') {
-        const frame = ctrlFrames(wc)[0]
-        txt = frame ? await frame.executeJavaScript('(' + olTextProbe.toString() + ')(null)', true) : ''
-      } else {
-        const t = ctrlTarget(wc, a.target)
-        txt = await ctrlFrameRun(t.frame, olTextProbe, t.sel)
-      }
+      const txt = await ctrlText(wc, a.target)
       return mcpText(txt || '(空)')
+    }
+    case 'ol_dialog': {
+      const wc = needTab()
+      if (a.policy) {
+        const p = ctrlSetDialogPolicy(wc, a.policy)
+        return mcpText('✓ 本标签对话框策略已设为 ' + p, { structuredContent: { ok: true, policy: p } })
+      }
+      const open = cdpDialogs(wc)
+      if (typeof a.accept !== 'boolean') {
+        if (!open.length) return mcpText('当前没有对话框', { structuredContent: { ok: true, dialogs: [] } })
+        const d = open[0]
+        return mcpText('页面正被 ' + d.type + ' 对话框卡住：「' + String(d.message || '').slice(0, 200) +
+          '」。传 accept=true 确认、accept=false 取消' + (d.type === 'prompt' ? '（可附 promptText）' : '') + '。',
+          { structuredContent: { ok: true, dialogs: open } })
+      }
+      const r = await ctrlDialog(wc, a.accept, a.promptText)
+      return mcpText('✓ 已' + (r.accepted ? '确认' : '取消') + ' ' + r.type + ' 对话框' + (r.message ? '：「' + String(r.message).slice(0, 120) + '」' : ''),
+        { structuredContent: { ok: true, handled: r } })
     }
     case 'ol_eval': {
       const wc = needTab()
@@ -2194,8 +2423,12 @@ async function ctrlHandle(req, res) {
     if (req.method === 'POST' && p === '/relaunch') {
       ctrlJSON(res, 200, { ok: true, relaunching: true, hint: '新实例约 3s 后可连' })
       setTimeout(() => {
-        // 显式带走原启动参数（--no-sandbox 之类），否则新实例可能起不来
-        app.relaunch({ args: process.argv.slice(1) })
+        // 参数必须显式给：process.argv.slice(1) 里第一个是 "."，那是相对当前工作目录的。
+        // 从 Finder 双击启动时工作目录不是应用目录，新实例就找不到应用 —— 表现是「点了
+        // 重启，应用再也没回来」，而旧实例已经退出了。
+        // 改用 execPath（Electron 绝对路径）+ __dirname（应用目录绝对路径）。
+        const extra = process.argv.slice(2).filter((a) => a.indexOf('--user-data-dir') === 0 || a.indexOf('--no-sandbox') === 0)
+        app.relaunch({ execPath: process.execPath, args: [__dirname].concat(extra) })
         app.exit(0)
       }, 260)
       return

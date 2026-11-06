@@ -75,7 +75,7 @@ UI 与功能全部由本仓库的代码自绘和定义 —— 这也是 Arc 本�
 | `POST /little {url}` | 开 Little Arc 小窗 |
 | `POST /navigate {url, tabId?}` | 跳转（默认当前激活标签） |
 | `POST /eval {js, tabId?}` | 页面内执行 JS，回传可序列化结果 |
-| `GET\|POST /snapshot {tabId?, maxLines?}` | **页面快照**：结构化文本 + `@N` 引用（省 token 的读页方式） |
+| `GET\|POST /snapshot {tabId?, maxLines?}` | **页面快照**：无障碍树 → 结构化文本 + `@N` 引用（穿透 Shadow DOM，省一半 token） |
 | `POST /run {code, tabId?}` | **批处理**：一次请求跑完整段多步 JS（helper 见下） |
 | `POST /handoff · /takeover {tabId, note?}` | **所有权**：交还用户（agent 动作被硬拦）/ 收回控制权 |
 | `POST /back·/forward·/reload {tabId?}` | 导航控制 |
@@ -104,6 +104,10 @@ CLI：`node arcctl.js help`（status / windows / tools / open / little / navigat
 不抄它的闭源引擎，只抄「agent 怎么读页、怎么少来回、怎么不跟人抢」这三件事。
 
 **① 快照 `@N` 引用（`/snapshot`）**
+
+> 2026-11-06 起，快照源已换成无障碍树、引用落地改为 `backendDOMNodeId`（见「控制面 v4」）。
+> 下面这段保留原始设计记录 —— 它说明的是「为什么当初要编号」，机制细节已不适用。
+
 - 页面 DOM → 结构化文本：`@3 [input:email] "邮箱" placeholder="you@example.com"`、`@5 [checkbox] "记住我"`、
   `@8 [link] "关于" href=/about`；纯文本块按行输出，不编号
 - 引用落地：命中元素打 `data-ol-ref="N"`（页面内属性）；每次快照用 `snapId` 换代，先清旧属性再重打
@@ -128,8 +132,11 @@ CLI：`node arcctl.js help`（status / windows / tools / open / little / navigat
 - 用途：验证码/登录/支付这类只有人能做的步骤，agent 主动让位而不是干等或乱试
 
 **限制（诚实记录）**
-- 动作走合成事件（pointer/mouse 序列）：绝大多数站点够用；Google 系等 `isTrusted` 校验场景需走 `wc-input` 受信注入（已有通道，未接进 helper）
-- 跨域 iframe：快照能读同源；跨域受 Chromium 隔离限制，只能跳过（不报错）
+> 前两条已由「控制面 v4」（2026-11-06）解决：动作改走 CDP 真事件、快照改读无障碍树（跨域 iframe 也能读）。
+> 这里保留原文是为了留下「当时为什么这么做」的记录。
+
+- ~~动作走合成事件（pointer/mouse 序列）：绝大多数站点够用；Google 系等 `isTrusted` 校验场景需走 `wc-input` 受信注入（已有通道，未接进 helper）~~
+- ~~跨域 iframe：快照能读同源；跨域受 Chromium 隔离限制，只能跳过（不报错）~~
 - 快照是即时快照，不做「DOM 变更订阅」；需要等待用 `waitFor`
 
 示例（`node arcctl.js run --file task.js`）：
@@ -160,7 +167,8 @@ v3 把控制面直接暴露成 **标准 MCP server**：宿主只认工具名和 
   让模型读到原因自己纠正；只有「未知工具」才走 JSON-RPC `-32602`
 - 分发包：`GET /tools` 给非 MCP 调用方（curl / shell 脚本）做能力发现，内容与 `tools/list` 同源（`mcpToolDefs()`）
 
-**12 个工具（`ol_*` 前缀，与 Ctrl API 一一对应，实现直接复用控制面函数、不走 HTTP 回环）**
+**内置工具（`ol_*` 前缀，与 Ctrl API 一一对应，实现直接复用控制面函数、不走 HTTP 回环）。
+14 个内置 + 插件贡献的若干（见「控制面 v4」与插件契约）**
 
 | 工具 | 作用 | 关键点 |
 |---|---|---|
@@ -168,7 +176,8 @@ v3 把控制面直接暴露成 **标准 MCP server**：宿主只认工具名和 
 | `ol_snapshot` | 页面 → `@N` 引用结构化文本 | `maxLines` 默认 200 / 上限 800 |
 | `ol_run` | ⭐ 一次跑完整段多步脚本 | helper 与 `/run` 完全同源（`ctrlRunCode`） |
 | `ol_open` / `ol_navigate` | 新开标签 / 当前标签跳转 | 复用地址栏归一化规则 |
-| `ol_click` / `ol_fill` / `ol_text` | 按 `@N` 或 CSS 选择器操作与读文本 | 引用失效即报 `OL_REF_STALE` |
+| `ol_click` / `ol_fill` / `ol_text` | 按 `@N` 或 CSS 选择器操作与读文本 | 走 CDP 真事件（`isTrusted=true`）；引用失效先按角色+名字自愈，找不到才报 `OL_REF_STALE` |
+| `ol_dialog` | 查看/处理 `alert`/`confirm`/`prompt` | 可设 `policy` 为 `auto-accept`/`auto-dismiss`/`manual` |
 | `ol_eval` | 页内执行 JS | 单步读取用；多步仍推荐 `ol_run` |
 | `ol_screenshot` | 截图 | 回 **image content（base64）**，模型可直接看；同时落 `shots/` |
 | `ol_handoff` / `ol_takeover` | 所有权切换 | 闸门同时收在 `ctrlRunCode` 入口（脚本不碰 helper 也会被拦）|
@@ -198,6 +207,98 @@ v3 把控制面直接暴露成 **标准 MCP server**：宿主只认工具名和 
 **边界**
 - OpenLoom 没启动时，宿主侧工具调用一律连不上（`on-demand` tier 每次会话首次调用才连，失败即报错，不静默）
 - 端口仍是 `127.0.0.1` 直连，无鉴权：本机任何进程都能调（与 v2 同级的信任模型，未变）
+
+
+## 控制面 v4：无障碍树快照与真事件（2026-11-06）
+
+v2/v3 的读页方式是「在页面里递归 `document.body`，自己判断哪些元素可交互，再 `dispatchEvent` 模拟点击」。
+这套思路有三个实测确认的天花板，v4 换个数据源就同时解掉了：
+
+| 旧实现的墙 | 实测事实 | v4 的解法 |
+|---|---|---|
+| 看不见 Shadow DOM | 一个含 3 个 shadow 控件的页面只输出 1 行，shadow 里的按钮/输入框全丢 | 改读 CDP `Accessibility.getFullAXTree`——浏览器本来就要为读屏软件算这棵树，open/closed shadow 全在里面 |
+| `isTrusted=false` | 合成 `MouseEvent` 派发的事件 `isTrusted:false`，Google 系与部分银行站点静默拒绝 | `Input.dispatchMouseEvent` / `dispatchKeyEvent` 发的是浏览器级真实事件 |
+| 对话框让整页挂死 | 页面 `alert()` 后连 `Accessibility.enable` 都超时，agent 只看到「莫名其妙超时」 | 接 `Page.javascriptDialogOpening`，自动处理或交给 `ol_dialog` 显式处理 |
+
+顺带的收益是**省一半 token**：同一张必应首页，旧 DOM walk 92 个引用 / 9822 字符，
+AX 树 79~162 个控件 / 1503~4662 字符——因为 AX 节点给的是「角色 + 可读名 + 影响操作的状态」，
+不是标签名、class、`href` 这类实现细节。
+
+**① 快照：`Accessibility.getFullAXTree`（`/snapshot`、`ol_snapshot`、`run` 里的 `snapshot()`）**
+
+- 逐 frame 取树：不带 `frameId` 只回主 frame（实测 childFrame 里的按钮在主 frame 树里数量为 0），
+  所以先 `Page.getFrameTree` 递归拿全部 frame id，再对每个 frame 单独取一次树，合并编号
+- 引用落地方式改为 **`backendDOMNodeId`**，不再往元素上打 `data-ol-ref` 属性。
+  两个理由：打属性会改页面 DOM，页面自己的框架重渲染一次就抹掉了；而且和页面自己的属性空间打架。
+  `backendDOMNodeId` 是浏览器内部编号，不碰 DOM，能被 `DOM.getBoxStrategy` 系列命令直接消费
+- 引用表条目 shape：`{ ref, role, name, backendDOMNodeId, frameId }`
+- 只有「能点、能填、能读」的角色才拿 `@N`（`AX_REF_ROLES`）；`list` / `navigation` / `form` 这类结构节点
+  照常输出但不占号——它们的价值是说明「这一堆控件属于同一组」，不是给 agent 点的
+- 噪声过滤：`none / generic / StaticText / InlineTextBox / LineBreak / paragraph / RootWebArea / Ignored / Splitter`
+- 状态只报影响操作的：`disabled / checked / collapsed / required / invalid / focused / selected`
+- 标题兜底：没标题的页面（`data:` URL、空白页）`getTitle()` 会原样回 URL，那串能有几千字符，
+  直接塞进快照等于让 agent 为一行噪声付 token → 超过 120 字符或与 URL 相同时显示 `(untitled)`
+
+**② 引用失效自愈（`ctrlResolveRefLive`）**
+
+页面重渲染一次并不会改变「那个叫 Sign in 的按钮」，但 `backendDOMNodeId` 会变。
+要求 agent 整页重来，是把浏览器内部实现细节泄漏到了使用成本上。所以：
+
+1. `DOM.getContentQuads` 能返回 quad → 引用还活着，直接用
+2. 报 `Could not find node with given id` → 重新取一次 AX 树，按「角色 + 可读名」找
+3. 唯一命中 → 就地替换注册表里的条目，**agent 无感**；多命中 → 才抛 `OL_REF_STALE`（附命中数量）
+4. 一个都找不到 → `OL_REF_STALE`，要求重新快照
+
+**③ 点击 / 填充 / 按键：CDP `Input` 域**
+
+- 点击走 `mouseMoved → mousePressed → mouseReleased` 三次，让 hover、`:active`、`pointerdown`
+  各个状态都正常走一遍；不用 `clickCount` 技巧
+- 填充：先点一下拿真实焦点（有些站点只在真 focus 后才渲染输入框）→ 清空 → `Input.insertText`
+- **清空不能用「⌘A + Backspace」**：`modifiers:4` 在 macOS 上不是 Command，实测选不中任何东西，
+  新值会被拼在老值后面（`PREEXISTING` → `PREEXISTINGNEW`）。改用 `commands:['selectAll']`，
+  那是编辑命令，跨平台语义一致，不依赖修饰键映射
+- `Input.insertText` 走「输入法提交」这条路径，中文不会被拆成一串独立按键
+- 坐标：`DOM.getContentQuads` / `getBoxModel` 对 iframe 内节点返回的就是**主 frame 视口坐标**，
+  可以直接喂 `Input.dispatchMouseEvent`，不用自己做 frame 偏移换算（实测跨 frame 点击命中，`isTrusted:true`）
+
+**④ 对话框：`ol_dialog`**
+
+- 页面弹出 `alert/confirm/prompt` 时，**除了 `Page.handleJavaScriptDialog` 之外所有 CDP 命令都会永久挂起**
+  （不是报错，是永远不 resolve）。所以 `cdpSend` 在发命令前先检查挂起队列，非处理命令一律直接抛
+  `OL_DIALOG_OPEN`（带对话框类型与消息），让 agent 知道到底发生了什么
+- 输入事件有额外一层：页面在 `click` 里调 `confirm()` 时，**那条 `Input.dispatchMouseEvent` 自己也会挂住**
+  （事件已送达，但浏览器不再回执）。所以输入事件走 `cdpSendInput`：和「对话框打开」事件赛跑，
+  先到哪个算哪个，最多等 1.2 秒。正常点击是 10ms 级别，只有真触发对话框时才走兜底
+- 默认策略 `auto-accept`：一个 agent 工具如果弹了 alert 就永久卡死，比多点一次「确定」糟得多。
+  需要「看到内容再决定」时用 `ol_dialog` 传 `policy:'manual'`，之后由 `accept:true/false` 显式处理
+- 点出来的对话框会记进 `ol_click` 的返回（`dialog: {type, message}`）——否则页面莫名其妙跳转/清空，
+  看起来像点错了
+
+**⑤ 顺带修掉的 `/relaunch` bug**
+
+`app.relaunch({ args: process.argv.slice(1) })` 里 `argv[1]` 是 `"."`，那是相对当前工作目录的。
+从 Finder 双击启动时工作目录不是应用目录，新实例就找不到应用——表现是「点了重启，应用再也没回来」，
+而旧实例已经退出了。改成 `{ execPath: process.execPath, args: [__dirname] }`，并只透传
+`--user-data-dir` / `--no-sandbox` 这两个真需要的开关。
+
+**实测（2026-11-06，真实 OpenLoom 实例）**
+
+| 场景 | 结果 |
+|---|---|
+| open + closed shadow 混合页面 | 5 个引用全部拿到，含 `"closed shadow button"`（DOM 递归完全看不见） |
+| 点 closed shadow 里的按钮 | `trusted: true`，页面事件处理函数执行 |
+| 填 shadow 里的输入框（中文） | `value: "覆盖测试"`，原值被正确替换不是被拼上 |
+| iframe 内按钮（跨 frame） | 快照里有 `@3 [button] "inner button"`，点击后页面收到 `{hit:1, trusted:true}` |
+| 引用失效自愈 | 重建 DOM 节点后旧 `@N` 仍能点中（坐标落在新按钮内），agent 无感 |
+| `alert` 自动确认 | 页面保持可操作，`dialogs()` 为空，后续 `evalJs` 正常 |
+| `confirm` manual 策略 | `ol_click` 返回 `dialog:{type:'confirm', message:'sure?'}`；`ol_dialog` 查看→`accept:false`→页面 `CONFIRM_RESULT:false` |
+| 真实必应首页 | 42~79 个引用 / 1503~4662 字符；搜索框 `fill` 成功、`evalJs` 回读一致 |
+
+**边界（诚实记录）**
+- 每个 `webContents` 同时只能有一个 debugger 附着：附着期间开真 DevTools 会失败。可接受。
+- CSS 选择器只在主 frame 里查（`document.querySelector` 本来也不跨 frame）；跨 frame 必须用 `@N`
+- AX 树不包含纯装饰的 canvas/WebGL 内容，也不给文本块的字符级位置；这类场景仍要截图
+- 快照仍是即时快照，不做 DOM 变更订阅；要等等页面变化用 `waitFor`
 
 
 ## 故障自愈（2026-10-13 落地）
