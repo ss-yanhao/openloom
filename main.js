@@ -1321,16 +1321,25 @@ ipcMain.handle('shell:open', async (_e, kind) => {
 //       GET /tools（工具清单）· POST /mcp（MCP Streamable HTTP，给 Agent 宿主直接挂载）
 // CLI：node arcctl.js help（参数与这里的端点一一对应）
 // 注意：能力等同 Chrome 的 --remote-debugging-port，端口可用 MINI_ARC_CTRL_PORT 环境变量改。
+// 只认「标签」= type 为 webview 的 webContents。这一道校验不是洁癖，是止血：
+// 主窗口外壳自己也是一个 webContents（wcId 恒为 1），而它的 id 就排在所有 webview 前面。
+// 只要不校验类型，`tabId: 1` 就能命中外壳，接着 /navigate 会把整个应用导航到外部站点、
+// /eval 会在外壳里执行页面脚本 —— 表现是「窗口还在、标签全没了」，且之后 ol_open 一律无效
+// （外壳已被换掉，没人再接 open-url-in-new-tab）。实测可复现，见 DESIGN.md「控制面 v4」。
+function ctrlIsTabWC(wc) {
+  return !!wc && !wc.isDestroyed() && wc.getType() === 'webview'
+}
+
 function ctrlFindWC(id) {
   if (id) {
     const wc = webContents.fromId(Number(id))
-    return wc && !wc.isDestroyed() ? wc : null
+    return ctrlIsTabWC(wc) ? wc : null
   }
   if (activeWcId) {
     const wc = webContents.fromId(activeWcId)
-    if (wc && !wc.isDestroyed()) return wc
+    if (ctrlIsTabWC(wc)) return wc
   }
-  const all = webContents.getAllWebContents().filter((w) => w.getType() === 'webview' && !w.isDestroyed())
+  const all = webContents.getAllWebContents().filter(ctrlIsTabWC)
   return all[0] || null
 }
 
@@ -1342,6 +1351,48 @@ function ctrlTabs() {
       try { url = w.getURL(); title = w.getTitle() } catch (_e) { /* 销毁竞态，忽略 */ }
       return { wcId: w.id, title, url, host: w.hostWebContents === win.webContents ? 'main' : 'little', owner: ctrlOwnerOf(w).owner }
     })
+}
+
+// 统一的「找不到标签」文案：区分「id 不存在」与「id 指向的不是标签」。
+// 后者最常见的就是主窗口外壳（wcId 1）—— 说清 type，调用方不必再猜。
+function ctrlNoTabMsg(id) {
+  if (!id) return '找不到目标标签：先调用 /status 或 ol_status 看 wcId 列表'
+  const any = webContents.fromId(Number(id))
+  if (any && !any.isDestroyed()) {
+    return 'tabId ' + id + ' 不是标签（type=' + any.getType() + '），不能当作标签操作；请用 /status 返回的 wcId'
+  }
+  return '找不到标签 wcId=' + id + '（可能已关闭）；请重新获取 wcId'
+}
+
+// 外壳是否还在。主窗口被导航到外部站点后，「窗口还在」但 index.html 已经没了，
+// 此时 send('open-url-in-new-tab') 是一封没人收的信 —— 旧代码照样回「✓ 已新开标签」。
+function ctrlShellAlive() {
+  if (!win || win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) return false
+  try { return /\/index\.html(\?|#|$)/.test(win.webContents.getURL() || '') } catch (_e) { return false }
+}
+
+// 开标签并**确认它真的开出来了**。返回 { ok, wcId?, url?, error? }。
+// 为什么必须有这一步：外壳 createTab 是异步的，且在外壳已被导航走 / 卡住 / 崩溃时完全静默无效。
+// 旧实现发完 IPC 立刻回成功，于是 agent 拿到「✓ 已新开标签」却再也找不到这个标签 —— 后续
+// 每个 ol_click / ol_snapshot 都报 OL_NO_TAB，看起来像「接口坏了」，实际是标签压根没建。
+async function ctrlOpenTab(url, timeoutMs) {
+  if (!ctrlShellAlive()) {
+    return { ok: false, error: '外壳已不在（主窗口不在 index.html 上），无法开标签' }
+  }
+  const before = new Set(webContents.getAllWebContents().filter(ctrlIsTabWC).map((w) => w.id))
+  try { win.webContents.send('open-url-in-new-tab', url) } catch (e) { return { ok: false, error: '发送开标签请求失败：' + e.message } }
+  const deadline = Date.now() + (Number(timeoutMs) || 4000)
+  while (Date.now() < deadline) {
+    const fresh = webContents.getAllWebContents().filter((w) => ctrlIsTabWC(w) && !before.has(w.id))
+    // 只要多出一个新标签就认（外壳可能改写 URL，如扩展页收口、重定向，所以不按 URL 严格比对）
+    if (fresh.length) {
+      let got = ''
+      try { got = fresh[0].getURL() || '' } catch (_e) { got = '' }
+      return { ok: true, wcId: fresh[0].id, url: got || url }
+    }
+    await new Promise((r) => setTimeout(r, 60))
+  }
+  return { ok: false, error: '外壳在 4 秒内没有新建标签（外壳可能卡住或已失效）' }
 }
 
 function ctrlJSON(res, code, obj) {
@@ -2130,7 +2181,18 @@ async function mcpCallTool(name, a) {
   a = a || {}
   const needTab = () => {
     const wc = ctrlFindWC(a.tabId)
-    if (!wc) throw ctrlErr('OL_NO_TAB', '找不到目标标签：先调用 ol_status 看 wcId 列表')
+    if (!wc) {
+      // 区分「id 不存在」和「id 指向的不是标签」：后者最常见的就是主窗口外壳（wcId 1）。
+      // 说清楚原因，否则调用方只会看到「找不到标签」，然后一遍遍猜 wcId。
+      let msg = '找不到目标标签：先调用 ol_status 看 wcId 列表'
+      if (a.tabId) {
+        const any = webContents.fromId(Number(a.tabId))
+        if (any && !any.isDestroyed()) {
+          msg = 'tabId ' + a.tabId + ' 不是标签（type=' + any.getType() + '）。不是所有 wcId 都能当标签用，请用 ol_status 返回的 wcId'
+        }
+      }
+      throw ctrlErr('OL_NO_TAB', msg)
+    }
     return wc
   }
   switch (name) {
@@ -2161,8 +2223,17 @@ async function mcpCallTool(name, a) {
       const url = ctrlNormalizeURL(a.url)
       if (!url) return { content: [{ type: 'text', text: '✗ 缺少 url' }], isError: true }
       if (!win || win.isDestroyed()) return { content: [{ type: 'text', text: '✗ 主窗口未就绪' }], isError: true }
-      win.webContents.send('open-url-in-new-tab', url)
-      return mcpText('✓ 已新开标签：' + url)
+      // 必须等标签真建出来再回话，否则「✓ 已新开标签」是假的，后续 @N 全部落空
+      const opened = await ctrlOpenTab(url)
+      if (!opened.ok) {
+        return {
+          content: [{ type: 'text', text: '✗ 开标签失败：' + opened.error + '\n\n先用 ol_status 确认外壳还在；若外壳已不在 index.html 上，需要重启应用。' }],
+          isError: true,
+          structuredContent: { ok: false, error: opened.error, error_code: 'OL_OPEN_FAILED' },
+        }
+      }
+      return mcpText('✓ 已新开标签 (tab ' + opened.wcId + ')：' + opened.url,
+        { structuredContent: { ok: true, wcId: opened.wcId, url: opened.url } })
     }
     case 'ol_navigate': {
       const wc = needTab()
@@ -2483,7 +2554,7 @@ async function ctrlHandle(req, res) {
 
     if (req.method === 'GET' && p === '/screenshot') {
       const wc = ctrlFindWC(tabId)
-      if (!wc) return ctrlJSON(res, 404, { ok: false, error: '找不到目标标签' })
+      if (!wc) return ctrlJSON(res, 404, { ok: false, error: ctrlNoTabMsg(tabId) })
       const img = await captureWC(wc)
       const dir = path.join(__dirname, 'shots')
       fs.mkdirSync(dir, { recursive: true })
@@ -2495,7 +2566,7 @@ async function ctrlHandle(req, res) {
     // 快照：GET（只读探测）/ POST（可带 maxLines），返回带 @N 引用的结构化文本
     if ((req.method === 'GET' || req.method === 'POST') && p === '/snapshot') {
       const wc = ctrlFindWC(tabId)
-      if (!wc) return ctrlJSON(res, 404, { ok: false, error: '找不到目标标签' })
+      if (!wc) return ctrlJSON(res, 404, { ok: false, error: ctrlNoTabMsg(tabId) })
       try {
         const data = await ctrlSnapshotData(wc, { maxLines: body.maxLines || u.searchParams.get('maxLines') })
         return ctrlJSON(res, 200, Object.assign({ ok: true, wcId: wc.id }, data))
@@ -2507,7 +2578,7 @@ async function ctrlHandle(req, res) {
     // 批处理执行：一次请求跑完整段多步 JS（脚本里 snapshot/click/fill/nav/waitFor 等直接可用）
     if (req.method === 'POST' && p === '/run') {
       const wc = ctrlFindWC(tabId)
-      if (!wc) return ctrlJSON(res, 404, { ok: false, error: '找不到目标标签' })
+      if (!wc) return ctrlJSON(res, 404, { ok: false, error: ctrlNoTabMsg(tabId) })
       const code = String(body.code || body.js || '').trim()
       if (!code) return ctrlJSON(res, 400, { ok: false, error: '缺少 code' })
       try { ctrlAssertAgent(wc, '批处理执行') } catch (e) {
@@ -2547,7 +2618,7 @@ async function ctrlHandle(req, res) {
     // 所有权：handoff 交还用户（agent 动作被拦）/ takeover 收回
     if (req.method === 'POST' && (p === '/handoff' || p === '/takeover' || p === '/owner')) {
       const wc = ctrlFindWC(tabId)
-      if (!wc) return ctrlJSON(res, 404, { ok: false, error: '找不到目标标签' })
+      if (!wc) return ctrlJSON(res, 404, { ok: false, error: ctrlNoTabMsg(tabId) })
       let owner = p === '/handoff' ? 'user' : p === '/takeover' ? 'agent' : String(body.owner || '')
       if (owner !== 'agent' && owner !== 'user') return ctrlJSON(res, 400, { ok: false, error: 'owner 只能是 agent / user' })
       const rec = ctrlSetOwner(wc, owner, body.note)
@@ -2559,8 +2630,10 @@ async function ctrlHandle(req, res) {
         if (!win || win.isDestroyed()) return ctrlJSON(res, 503, { ok: false, error: '主窗口未就绪' })
         const url = ctrlNormalizeURL(body.url)
         if (!url) return ctrlJSON(res, 400, { ok: false, error: '缺少 url' })
-        win.webContents.send('open-url-in-new-tab', url)   // 走外壳 createTab，标签栏/Spaces 全部正常生效
-        return ctrlJSON(res, 200, { ok: true, opened: url })
+        // 走外壳 createTab，标签栏/Spaces 全部正常生效；但必须等它真建出来再回话
+        const r = await ctrlOpenTab(url)
+        if (!r.ok) return ctrlJSON(res, 502, { ok: false, error: r.error, error_code: 'OL_OPEN_FAILED' })
+        return ctrlJSON(res, 200, { ok: true, opened: r.url, wcId: r.wcId })
       }
       case '/little': {
         openLittle(ctrlNormalizeURL(body.url) || 'https://www.bing.com')
@@ -2606,7 +2679,7 @@ async function ctrlHandle(req, res) {
       }
       case '/navigate': {
         const wc = ctrlFindWC(tabId)
-        if (!wc) return ctrlJSON(res, 404, { ok: false, error: '找不到目标标签' })
+        if (!wc) return ctrlJSON(res, 404, { ok: false, error: ctrlNoTabMsg(tabId) })
         try { ctrlAssertAgent(wc, '跳转') } catch (e) { return ctrlJSON(res, 409, { ok: false, error: e.message, error_code: e.error_code }) }
         const url = ctrlNormalizeURL(body.url)
         if (!url) return ctrlJSON(res, 400, { ok: false, error: '缺少 url' })
@@ -2615,7 +2688,7 @@ async function ctrlHandle(req, res) {
       }
       case '/eval': {
         const wc = ctrlFindWC(tabId)
-        if (!wc) return ctrlJSON(res, 404, { ok: false, error: '找不到目标标签' })
+        if (!wc) return ctrlJSON(res, 404, { ok: false, error: ctrlNoTabMsg(tabId) })
         if (!body.js) return ctrlJSON(res, 400, { ok: false, error: '缺少 js' })
         try { ctrlAssertAgent(wc, '页面脚本') } catch (e) { return ctrlJSON(res, 409, { ok: false, error: e.message, error_code: e.error_code }) }
         const r = await wc.executeJavaScript(body.js, true)
@@ -2623,12 +2696,12 @@ async function ctrlHandle(req, res) {
         try { result = JSON.parse(JSON.stringify(r ?? null)) } catch (_e) { result = String(r) }
         return ctrlJSON(res, 200, { ok: true, result })
       }
-      case '/back':    { const wc = ctrlFindWC(tabId); if (!wc) return ctrlJSON(res, 404, { ok: false, error: '找不到目标标签' }); try { ctrlAssertAgent(wc, '后退') } catch (e) { return ctrlJSON(res, 409, { ok: false, error: e.message, error_code: e.error_code }) }; if (wc.navigationHistory.canGoBack()) wc.goBack(); return ctrlJSON(res, 200, { ok: true }) }
-      case '/forward': { const wc = ctrlFindWC(tabId); if (!wc) return ctrlJSON(res, 404, { ok: false, error: '找不到目标标签' }); try { ctrlAssertAgent(wc, '前进') } catch (e) { return ctrlJSON(res, 409, { ok: false, error: e.message, error_code: e.error_code }) }; if (wc.navigationHistory.canGoForward()) wc.goForward(); return ctrlJSON(res, 200, { ok: true }) }
-      case '/reload':  { const wc = ctrlFindWC(tabId); if (!wc) return ctrlJSON(res, 404, { ok: false, error: '找不到目标标签' }); try { ctrlAssertAgent(wc, '刷新') } catch (e) { return ctrlJSON(res, 409, { ok: false, error: e.message, error_code: e.error_code }) }; wc.reload(); return ctrlJSON(res, 200, { ok: true }) }
+      case '/back':    { const wc = ctrlFindWC(tabId); if (!wc) return ctrlJSON(res, 404, { ok: false, error: ctrlNoTabMsg(tabId) }); try { ctrlAssertAgent(wc, '后退') } catch (e) { return ctrlJSON(res, 409, { ok: false, error: e.message, error_code: e.error_code }) }; if (wc.navigationHistory.canGoBack()) wc.goBack(); return ctrlJSON(res, 200, { ok: true }) }
+      case '/forward': { const wc = ctrlFindWC(tabId); if (!wc) return ctrlJSON(res, 404, { ok: false, error: ctrlNoTabMsg(tabId) }); try { ctrlAssertAgent(wc, '前进') } catch (e) { return ctrlJSON(res, 409, { ok: false, error: e.message, error_code: e.error_code }) }; if (wc.navigationHistory.canGoForward()) wc.goForward(); return ctrlJSON(res, 200, { ok: true }) }
+      case '/reload':  { const wc = ctrlFindWC(tabId); if (!wc) return ctrlJSON(res, 404, { ok: false, error: ctrlNoTabMsg(tabId) }); try { ctrlAssertAgent(wc, '刷新') } catch (e) { return ctrlJSON(res, 409, { ok: false, error: e.message, error_code: e.error_code }) }; wc.reload(); return ctrlJSON(res, 200, { ok: true }) }
       case '/close': {
         const wc = ctrlFindWC(tabId)
-        if (!wc) return ctrlJSON(res, 404, { ok: false, error: '找不到目标标签' })
+        if (!wc) return ctrlJSON(res, 404, { ok: false, error: ctrlNoTabMsg(tabId) })
         if (wc.hostWebContents === win.webContents) {
           win.webContents.send('ext-close-tab', wc.id)   // 主窗口标签：走外壳 closeTab（标签栏同步清理）
         } else {
@@ -3408,6 +3481,22 @@ app.whenReady().then(async () => {
     },
   })
   win.loadFile('index.html')
+
+  // 主窗口只许停在 index.html 上（第二道闸，第一道是 ctrlIsTabWC）。
+  // 外壳被导航到外部站点 = 应用界面消失：窗口还在、标签全丢、ol_open 一律失效。
+  // 正常流程里没有任何地方需要主窗口导航去别处（网页全在 webview 里），所以这里可以一刀切拦掉。
+  win.webContents.on('will-navigate', (e, url) => {
+    if (/\/index\.html(\?|#|$)/.test(url || '') || (url || '').startsWith('file://' + path.join(__dirname, 'index.html'))) return
+    e.preventDefault()
+    console.log('[shell] 拦截主窗口导航 ->', String(url).slice(0, 160))
+  })
+  // 外壳里的 window.open / target=_blank 也不该在主人格里打开
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url || '')) {
+      win.webContents.send('open-url-in-new-tab', url)
+    }
+    return { action: 'deny' }
+  })
 
   // Agent 控制接口：本机 HTTP 服务，127.0.0.1 only
   const ctrlPort = Number((process.env.OPENLOOM_CTRL_PORT || process.env.MINI_ARC_CTRL_PORT)) || 8787

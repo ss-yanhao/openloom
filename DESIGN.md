@@ -300,6 +300,30 @@ AX 树 79~162 个控件 / 1503~4662 字符——因为 AX 节点给的是「角�
 - AX 树不包含纯装饰的 canvas/WebGL 内容，也不给文本块的字符级位置；这类场景仍要截图
 - 快照仍是即时快照，不做 DOM 变更订阅；要等等页面变化用 `waitFor`
 
+**⑥ 三条让「功能明明做了却报失败」的缺陷（2026-11-06 下午补修）**
+
+v4 上线后 agent 仍然报失败，但 AX 树、真事件、自愈三项逐条实测都是好的。真凶在这三条：
+
+- **外壳能被当成标签操作。** 主窗口自己也是一个 `webContents`，`wcId` 恒为 `1`，
+  而且 id 排在所有 webview 之前。`ctrlFindWC` 以前只判 `!isDestroyed()`，于是
+  `/eval {"tabId":1}` 拿到的是外壳的 `file:///…/index.html`，`/navigate {"tabId":1}`
+  直接把整个应用界面导航去外部站点——**窗口还在、标签全没了**，`/status` 从此永远返回
+  `tabs: []`，而 `ol_open` 还在回「✓ 已新开标签」（`open-url-in-new-tab` 已经没人接收）。
+  修法：新增 `ctrlIsTabWC(wc)`（必须 `getType() === 'webview'`），`ctrlFindWC` 的显式 id
+  分支、活动标签分支、兜底分支全部过这道闸；另加 `ctrlNoTabMsg(id)` 区分「id 不存在」与
+  「id 指向的不是标签」，后者直接报出 `type=window`，调用方不必再猜 wcId。
+  第二道闸是主窗口的 `will-navigate`：只允许停在 `index.html` 上，其余一律 `preventDefault`。
+  正常流程里没有任何地方需要主窗口导航去别处（网页全在 webview 里），可以一刀切。
+- **`ol_open` 是 fire-and-forget。** 旧实现发完 IPC 立刻回成功，不验证标签真的建出来。
+  修法：`ctrlOpenTab(url, timeoutMs)` 先查 `ctrlShellAlive()`（主窗口 URL 必须匹配
+  `/\/index\.html(\?|#|$)/`），发请求后**轮询 webContents 列表，等真出现一个新 webview**
+  （最多 4 秒），成功才回 `{ok:true, wcId, url}`，超时回 `OL_OPEN_FAILED` 并提示
+  「若外壳已不在 index.html 上，需要重启应用」。`/open` 与 `ol_open` 共用这一条。
+- **页面没加载完时快照必然为空。** 这不是 bug，是重站点的正常状态：aramgg 详情页
+  `ol_open` 后 13ms 取快照是 `frames:1, refs:0, chars:22`，等 10 秒后同一 tab 变成
+  `frames:5, refs:78, chars:2369`。`ol_open` 只保证标签存在，不保证页面加载完；
+  调用方要么 `wait`/`waitFor`，要么先看 `ol_status` 里的 title/url 是否已经有值。
+
 
 ## 故障自愈（2026-10-13 落地）
 
