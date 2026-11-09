@@ -124,6 +124,42 @@ ipcMain.handle('wc-input', (_e, wcId, events) => {
   return true
 })
 
+// 真实受信点击（CDP Input 域，2026-11-09）。
+// 比上面的 sendInputEvent 多一条、但正是关键的一条：**目标 webContents 停在屏外
+// （left:-9999px）或 visibility:hidden 时，CDP 的 Input 事件照样送达且 isTrusted=true**。
+// sendInputEvent 在同样状态下路由全部丢失（2026-10-20 实测三连拒），AI 工作台因此被迫
+// 「把引擎室 webview 摆到面板位置上、再盖一层『引擎转接中…』遮罩」—— 用户看到的就是
+// 一个不属于对话框的东西。有了这条通道，引擎室可以永远停在屏外，遮罩整段可以删掉。
+//
+// 但有一条实测边界（2026-11-09）：**整个窗口不在前台时，CDP 点击一样送不到**（
+// 标记监听器零命中；把 wrap 从 -9999px 改到屏内、把 #wb-layer 铺满、z-index 提到
+// 99999 都无效；一旦 focusWindow() 让 document.hasFocus() 变 true，同一条命令立刻生效）。
+// 所以这里在发事件前先打开焦点模拟 —— Chromium 因此认为该目标「有焦点」，
+// 点击不再依赖用户此刻是不是正看着 OpenLoom 窗口。
+ipcMain.handle('wc-cdp-click', async (_e, wcId, x, y) => {
+  const wc = webContents.fromId(Number(wcId))
+  if (!wc || wc.isDestroyed()) throw new Error('webview 不存在')
+  const px = Number(x) || 0
+  const py = Number(y) || 0
+  // 焦点模拟 + 生命周期强制活跃：让这个目标在 Chromium 眼里「有焦点、在前台」，
+  // 从而不依赖窗口是否被别的应用盖住（2026-11-09 实测窗口被遮挡时
+  // document.visibilityState 会变 hidden，此时 Input 域的事件被整批丢弃）
+  try { await cdpSend(wc, 'Emulation.setFocusEmulationEnabled', { enabled: true }) } catch (_e2) {}
+  try { await cdpSend(wc, 'Page.setWebLifecycleState', { state: 'active' }) } catch (_e2) {}
+  try { await cdpSend(wc, 'Page.bringToFront') } catch (_e2) {}
+  // 与 ctrlClick 同款序列：不用 clickCount 技巧，让 hover / :active / pointerdown 都走一遍
+  await cdpSendInput(wc, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, button: 'none' })
+  await cdpSendInput(wc, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: px, y: py, button: 'left', clickCount: 1 })
+  await cdpSendInput(wc, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: px, y: py, button: 'left', clickCount: 1 })
+  const dlg = cdpDialogs(wc)[0]
+  return {
+    ok: true,
+    trusted: true,
+    at: { x: Math.round(px), y: Math.round(py) },
+    dialog: dlg ? { type: dlg.type, message: String(dlg.message || '').slice(0, 200) } : null,
+  }
+})
+
 // 网页右键菜单的「动作执行」（2026-10-27）
 // 分工铁律：壳层只负责画菜单（DOM、可配置、可主题化），**一切副作用留在主进程**。
 // 编辑类动作必须走 guest 自己的 cut/copy/paste —— 壳层的 navigator.clipboard 拿到的是

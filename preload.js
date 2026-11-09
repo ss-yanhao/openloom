@@ -34,6 +34,9 @@ contextBridge.exposeInMainWorld('shellBridge', {
   tabDigest: (wcId, maxChars) => ipcRenderer.invoke('tab-digest', wcId, maxChars),
   // 真实受信输入注入（主进程 sendInputEvent）：插件自动化三方页面（Gemini 上传等）用
   sendWCInput: (wcId, events) => ipcRenderer.invoke('wc-input', wcId, events),
+  // 真实受信点击（主进程 CDP Input 域）：屏外 / visibility:hidden 的 webview 也能收到，
+  // sendInputEvent 在那种状态下路由全丢。AI 工作台的引擎室靠这条常驻屏外。
+  cdpClick: (wcId, x, y) => ipcRenderer.invoke('wc-cdp-click', wcId, x, y),
   // ===== 原生驾驶舱 · 转接通道（dsh / 网关流式）=====
   focusWindow: () => ipcRenderer.invoke('win-focus'),
   // 红绿灯显隐（macOS）：侧边栏收起时连窗口按钮一起收（2026-10-22）

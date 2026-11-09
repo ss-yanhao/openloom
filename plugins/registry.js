@@ -180,6 +180,9 @@
       getTabSource: async (id) => (host.getTabSource ? host.getTabSource(id) : null),
       // 真实受信输入注入（主进程 sendInputEvent，isTrusted=true）：三方页面自动化
       sendWCInput: (wcId, events) => (host.sendWCInput ? host.sendWCInput(wcId, events) : false),
+      // 真实受信点击（主进程 CDP Input 域，isTrusted=true）：屏外 / 隐藏的 webview 也送达，
+      // sendInputEvent 做不到 —— AI 工作台的引擎室靠这条常驻屏外（2026-11-09）
+      cdpClick: (wcId, x, y) => (host.cdpClick ? host.cdpClick(wcId, x, y) : Promise.resolve({ ok: false })),
       sendToWebview: (wv, ch, ...args) => { host.sendToWebview && host.sendToWebview(wv, ch, ...args) },
       captureActive: (opts) => host.captureActive(opts),
       // 系统选目录（插件菜单「保存位置…」用）：{ ok, path } | { ok:false, canceled:true }

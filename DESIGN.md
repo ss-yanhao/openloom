@@ -400,7 +400,7 @@ v4 上线后 agent 仍然报失败，但 AX 树、真事件、自愈三项逐条
 |---|---|---|
 | `--z-web` | 0 | 网页（`main` / `#views`，外加 `isolation:isolate` 防 webview 合成层逃逸）|
 | `--z-panel` | 300 | 插件窗口（`#plugin-panel` 抽屉）|
-| `--z-panel-web` | 310 | 面板内的网页层（工作台「查看网页」的 `#wb-layer`、Gemini 转接遮罩）|
+| `--z-panel-web` | 310 | 面板内的网页层（工作台引擎室的 `#wb-layer`；转接遮罩已于 2026-11-09 删除）|
 | `--z-float` | 400 | 面板内浮层（`#wb-menu` 模型/+ 菜单、返回对话按钮）——**都在面板内，不许越过侧边栏** |
 | `--z-sidebar` | 500 | 侧边栏（顶层）|
 | `--z-menu` | 700 | 全局右键菜单、命令面板（`#palette` 710）、**锚在侧边栏上的弹出面板**（`#plugbar-cust` / `#toolbar-cust`）|
@@ -730,11 +730,12 @@ Customize Chrome 侧边栏（`side_panel.customize_chrome.mojom.CustomizeToolbar
 - **上下文半黑箱规则**：绑定标签在「发送时」附上——API 引擎拼进消息
   （标题+URL+源码截 120K），网页引擎走上传编排；失败回退拼文本。UI 只显示轻量芯片。
 - **绑定全局化**：bind.all 单键（驾驶舱的上下文选择跨引擎共用），旧 bind.* 弃用。
-- ⚠️ **sendInputEvent 铁律（本轮最大教训）**：真实点击只路由给「真在屏上」的 guest——
-  visibility:hidden / -9999px 屏外 / opacity:0 三种隐藏态全部静默丢事件（三连实测）；
-  **窗口被其他 App 遮挡时整个 guest 输入路由停摆**（rAF 冻结同源）。解法：
-  驱动前 focusWindow（app.focus steal:true）+ slot 原位可见 + 品牌遮罩（`--z-panel-web`+2）盖住。
-  且不能依赖 syncRect——它有 `!curId` 早退，原生模式 showWorkbench 未跑时 curId=null。
+- ⚠️ **sendInputEvent 铁律（2026-10-20，已被 2026-11-09 的 CDP 通道取代，见下节）**：
+  真实点击只路由给「真在屏上」的 guest——visibility:hidden / -9999px 屏外 / opacity:0
+  三种隐藏态全部静默丢事件（三连实测）；窗口被其他 App 遮挡时整个 guest 输入路由停摆。
+  当时的解法是「驱动前 focusWindow + slot 原位可见 + 品牌遮罩盖住」。**这条限制只对
+  `sendInputEvent` 成立**：换成 CDP `Input.dispatchMouseEvent` 后，屏外 + opacity:0 的
+  guest 照样能点进去，于是摆位与遮罩全部删除。
 - **busy 闸门**：生成中禁重复发送（探针注意：旧循环未结束会让新 send 静默丢弃，
   读数前先等 send.disabled 解除）。
 - 验收：dsh 链路通（账号欠费另说）/ 网关流式通（"1+1等于2。"）/ gemini-web 全链通
@@ -767,8 +768,8 @@ Customize Chrome 侧边栏（`side_panel.customize_chrome.mojom.CustomizeToolbar
 **① 内嵌看网页 → 在网页中打开。** 「查看网页」把引擎室 webview 摊在插件面板里，既挤又会
 跟合成层打架，交互还不如普通标签。整个模式删除（`setViewWeb` / 返回按钮 / pills 行 /
 `showWorkbench` / `syncRect` / rAF 跟随，约 300 行），换成菜单里的「在网页中打开」：
-`ctx.openTab(引擎页 URL)` —— 共享 cookie，登录一次工作台也生效。引擎室 webview 只在
-`sendWeb` 驱动的那几秒临时占位（真实点击需要 guest 在屏上），其余时间永远在屏外。
+`ctx.openTab(引擎页 URL)` —— 共享 cookie，登录一次工作台也生效。引擎室 webview 永远在屏外
+（2026-11-09 改走 CDP 点击后，连「驱动那几秒」也不必再占位了，见「引擎室常驻屏外」节）。
 
 **② 共享状态 = 对话框上方一枚胶囊。** 「共享 N 个标签页 / 共享页面」，点开是全部标签的
 勾选列表（可连续勾选、「全部取消共享」）。取代了顶部分享条 + composer 芯片行两套重复表达。
@@ -825,6 +826,54 @@ OpenLoom 走 `tools/chrome-import.js`（零依赖只读搬运，见下节）。
   两道闸：`did-fail-load` 忽略 -3；壳层 `unhandledrejection` 白名单掉 `ERR_ABORTED` / `GUEST_VIEW_MANAGER_CALL`
 - **ready 自己记账**：`wv.isLoading()` 在未 ready 时本身就抛，用 slot 上的 `ready` 标志 + `dom-ready` 事件
 - `url` 也自己记账（`s.url`）：`src` 属性不再是真相，否则每次清单变更都会误判「地址变了」而重载
+
+### 引擎室常驻屏外：CDP 点击 + busy 边沿收尾（2026-11-09，yanhao 报障后重做）
+
+用户报了两件事：「⚠ 找不到发送按钮（该站点可能还没适配）」和「回答问题时为什么显示
+『引擎转接中』？这不合理，前端应该只是个普通的对话框」。两条都指向同一段历史包袱。
+
+**① 「引擎转接中…」遮罩整段删除。** 它存在的唯一理由是 `sendInputEvent` 的铁律——真实点击
+只路由给「真在屏上」的 guest，所以每次发送都得把引擎室 webview 临时摆到面板位置、盖一层
+遮罩挡住、结束再收回去。换成 CDP `Input.dispatchMouseEvent`（新增 IPC `wc-cdp-click` →
+`preload.cdpClick` → 宿主 `ctx.cdpClick`）后，**屏外 guest 照样收到 `isTrusted=true` 的点击**，
+摆位、`coverFit()`、遮罩全部删除，用户不再看见任何转接过程。
+
+**② 唯一真正决定成败的是 wrap 的 `visibility`。** 逐项对照实测（同一会话，每次只改一个变量）：
+
+| wrap 的 CSS | CDP 点击是否送达 |
+|---|---|
+| `-9999px` + `visibility:hidden` | **零送达**（整个 Input 域被丢弃） |
+| `-9999px` + `visibility:visible` | 送达 |
+| `-9999px` + `visible` + `opacity:0` | 送达 |
+| `left:200px`（在屏上）+ `hidden` | 送达（但屏外时是最致命的组合） |
+
+→ `ensureSlot()` 的 wrap 必须是 `visibility:visible + opacity:0 + left:-9999px`。
+`display:none` 也不行（会让 guest 以退化尺寸定型，2026-10-15）。**窗口焦点仍然要**：
+
+**③ `focusWindow()` 保留。** 窗口不在前台时 guest 也收不到输入事件（实测：同一段代码，
+窗口失焦就点完静默无反应）。用户此刻正在面板里敲回车，窗口本来就该在前台。
+
+**④ 抓回复：判据不能用节点数，也不能用标记。** 两个坑都实测踩过：
+- 数「回复节点变多」→ Gemini 从头到尾只有 **1 个** `.response-container`，且生成期间
+  `.markdown` 根本不存在（文本完成时才一次性落地），永远判成「没有新回答」。
+- 给旧节点打 `data-wb-seen`、只认没标记的 → **Angular 复用同一个 DOM 节点**，标记一直留着，
+  永远等不到「新」节点。
+- 唯一可靠信号是**「停止回答」按钮**：点击后 `aria-label` 从「发送」变「停止回答」，生成完
+  再变回来。所以 `sendWeb` 分两段：先等 busy 由 false→true（最多 6 秒，识别不到也不判死，
+  通用适配器没有这种按钮），再等 busy→false 且正文连续 3 轮（1.05 秒）不变即收尾。
+  `baseText` 只用来挡掉「站点没接住这次点击」时抓到上一轮答案。
+
+**⑤ 选择器随站点改版更新。** 2026-11-09 实测 Gemini 页面里 `model-response` / `message-content`
+**已经不存在**，结构是 `.conversation-container > user-query + .response-container(.markdown)`。
+抓取口径统一成「最后一个 `.response-container`（无则回退旧选择器）→ 取 `.markdown`（没有就取
+节点本身）→ clone 后删掉 follow-up / message-actions / response-footer / mat-icon / button →
+`textContent` 归一空白」。**必须用 `textContent` 而不是 `innerText`**：引擎室常驻屏外，无布局
+时 `innerText` 是空串（实测同一条回复 innerText 长 8、textContent 长 85）。
+
+**⑥ 顺带修掉的填充缺陷。** `jsGeminiFill` 原来写的是 `execCommand("insertText",false,JSON.stringify(json))`，
+多套了一层 stringify —— 用户问题会带着一对外字面引号进编辑器（实测「你好世界」变成 `"你好世界"`）。
+
+**验收**：连续两轮发送都拿到正文（`QA`、`DONE`），遮罩零出现，引擎室全程 `left:-9999px`。
 
 ## 从 Chrome 搬数据（2026-10-22 落地 v1，tools/chrome-import.js）
 

@@ -242,8 +242,19 @@
   // （input 的 change 监听不校验 isTrusted）。任一步失败 → 回退文字注入。
   const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 
+  // 真实受信点击，走 CDP Input 域（ctx.cdpClick）而不是 sendInputEvent。
+  // 关键是它**不要求 webview 在屏幕内**：引擎室常态停在 -9999px，CDP 事件照样送达
+  // （2026-11-09 逐项对照实测）。所以以前那套「把 webview 临时摆到面板位置、盖一层
+  // 「引擎转接中…」遮罩、结束再收回去」的操作整段删了，用户完全看不到转接过程。
+  // 但**必须保持 wrap 的 visibility:visible**（见 ensureSlot 注释）：visibility:hidden
+  // 时 Chromium 判为不可见渲染帧，Input 域事件被整批丢弃，点了静默无效。
+  // 宿主没提供 cdpClick 时（旧壳层 / 别的宿主）回退老的 sendInputEvent，功能不至于断。
   async function realClick(wv, x, y) {
     const wcId = wv.getWebContentsId()
+    if (ctx.cdpClick) {
+      const r = await ctx.cdpClick(wcId, x, y)
+      if (r && r.ok) return r
+    }
     return ctx.sendWCInput(wcId, [
       { type: 'mouseMove', x, y },
       { type: 'mouseDown', x, y, button: 'left', clickCount: 1 },
@@ -681,14 +692,26 @@
 
   // ===== 网页模型驱动脚本（fill / send / scrape 三段，按 adapter 取表）=====
   // gemini = 逐站点验证过的适配器；generic = 通用兜底（INPUT_SELECTORS + 猜发送键 + assistant 节点）
+  // 发送按钮：Gemini 的发送键只在编辑器**有内容时**才存在（空输入框时整页 40 个 button 里
+  // 一个 aria-label="发送" 都没有），所以这里必须给出「现在到底为什么找不到」的具体原因，
+  // 否则报错只会是一句无用的「可能还没适配」（2026-11-09）。
   const JS_GEMINI_SEND_BTN =
-    '(function(){const btns=[...document.querySelectorAll("button")].filter(b=>b.getClientRects().length);' +
-    'const btn=btns.find(b=>/发送/.test(b.getAttribute("aria-label")||""));' +
-    'if(!btn)return{ok:false,why:"no-send-btn"};' +
-    'const r=btn.getBoundingClientRect();' +
+    '(function(){' +
+    'var all=[].slice.call(document.querySelectorAll("button"));' +
+    'var vis=all.filter(function(b){return b.getClientRects().length});' +
+    // 先按语义找：中文「发送」/ 英文 send，取 aria-label、title、data-testid、文本四处之一
+    'var hit=vis.find(function(b){var l=(b.getAttribute("aria-label")||"")+" "+(b.getAttribute("title")||"")+" "+(b.getAttribute("data-testid")||"");return /发送|send/i.test(l)});' +
+    // 兜底：正在生成时键会变成「停止」，说明上一条还没结束 —— 单独报出来，别当适配失败
+    'var busy=vis.some(function(b){return /停止|stop/i.test(b.getAttribute("aria-label")||"")});' +
+    'if(!hit)return{ok:false,why:busy?"still-busy":"no-send-btn",total:all.length,visible:vis.length};' +
+    'if(hit.disabled)return{ok:false,why:"send-disabled"};' +
+    'var r=hit.getBoundingClientRect();' +
     'return{ok:true,x:r.left+r.width/2,y:r.top+r.height/2}})()'
 
   function jsGeminiFill(text) {
+    // 注意：**只 stringify 一次**。旧版写的是 JSON.stringify(json)，等于把已带引号的 JSON
+    // 字符串再包一层引号，插进编辑器就变成「"你好世界"」——用户提问里凭空多一对引号。
+    // 2026-11-09 复现并修正。
     const json = JSON.stringify(text)
     return '(function(){try{' +
       'const el=document.querySelector(".ql-editor[contenteditable=true]");' +
@@ -696,16 +719,50 @@
       'el.focus();' +
       'document.execCommand("selectAll",false,null);' +
       'document.execCommand("delete",false,null);' +
-      'document.execCommand("insertText",false,' + JSON.stringify(json) + ');' +
+      'document.execCommand("insertText",false,' + json + ');' +
       'el.dispatchEvent(new Event("input",{bubbles:true}));' +
       'return{ok:true}' +
       '}catch(e){return{ok:false,why:"err:"+e.message}}})()'
   }
 
-  const JS_GEMINI_SCRAPE =
-    '(function(){const nodes=[...document.querySelectorAll("model-response, .model-response, message-content")];' +
-    'const last=nodes[nodes.length-1];' +
-    'return{text:last?(last.innerText||""):"", count:nodes.length}})()'
+  // 抓回复。**不能只用 innerText**：webview 停在屏外（left:-9999px）或 visibility:hidden 时
+  // Chrome 不做布局，innerText 直接返回空串，而 textContent 照样完整（2026-11-09 实测
+  // 同一条回复 innerText 长度 8 / textContent 长度 85）。引擎室现在永远在屏外，所以
+  // 主口径必须是 textContent。
+  // 只取 .markdown 正文，并剔掉尾部的 follow-up 追问建议（那是按钮文字，不是回答的一部分）。
+  // Gemini 抓取。选择器必须是「按轮次增长」的容器，count 才能当新回答的判据。
+  // 2026-11-09 实测：Gemini 改版后页面里**已经没有** model-response / message-content，
+  // 每一轮的结构是 .conversation-container > user-query + .response-container(.markdown)。
+  // 所以首选 .response-container（每答一轮加一个），旧选择器降级成兜底。
+  // 判据必须是 busy（「停止回答」按钮在不在）+ 正文文本，而不是「节点数变多」：
+  // 2026-11-09 实测 Gemini 一轮对话从头到尾都只有 1 个 .response-container，
+  // 生成中 .markdown 还不存在（文本只在完成时才落地），所以数节点、比文本长度
+  // 都会得出「没有新回答」的错误结论。
+  const JS_SCRAPE_STRIP = 'follow-up, message-actions, .response-footer, .response-footer-container, .buttons-container, .response-container-footer, mat-icon, button'
+
+  // 抓最后一条回答的正文 + 站点是否还在生成。
+  // **两个坑，2026-11-09 都实测踩过**：
+  // ① 不能用「节点数变多」判断新回答 —— Gemini 从头到尾只有一个 .response-container，
+  //    且生成期间 .markdown 根本不存在（文本在完成时才一次性落地）。
+  // ② 不能用「给旧节点打标记、只认没标记的」—— Angular 复用同一个 DOM 节点，
+  //    标记会一直留着，于是永远等不到「新」节点。
+  // 唯一可靠的信号是「停止回答」按钮：生成中是它的 aria-label，结束变回「发送」。
+  // 所以 sendWeb 按 busy 由 true→false 的边沿 + 正文非空来收尾（见上面的轮询）。
+  const JS_SCRAPE_ANSWER =
+    '(function(){' +
+    'var STRIP=' + JSON.stringify(JS_SCRAPE_STRIP) + ';' +
+    'var busy=[].slice.call(document.querySelectorAll("button")).some(function(b){var l=b.getAttribute("aria-label")||"";return /停止|stop/i.test(l)});' +
+    'var all=[].slice.call(document.querySelectorAll(".response-container"));' +
+    'if(!all.length)all=[].slice.call(document.querySelectorAll("model-response, .model-response, message-content"));' +
+    'if(!all.length)return{text:"",count:0,busy:busy};' +
+    'var last=all[all.length-1];' +
+    'var md=last.querySelector(".markdown")||last.querySelector(".model-response-text");' +
+    'if(!md)return{text:"",count:all.length,busy:busy};' +
+    'var clone=md.cloneNode(true);' +
+    '[].slice.call(clone.querySelectorAll(STRIP)).forEach(function(n){if(n.parentNode)n.parentNode.removeChild(n)});' +
+    'var t=(clone.textContent||"").replace(/\\u00a0/g," ").replace(/[ \\t]+/g," ").replace(/\\n{3,}/g,"\\n\\n").trim();' +
+    'return{text:t,count:all.length,busy:busy}})()'
+  const JS_GEMINI_SCRAPE = JS_SCRAPE_ANSWER
 
   // 通用填充：textarea / input 走原生 value setter（React 受控组件才认），contenteditable 走 execCommand
   function jsGenericFill(text) {
@@ -730,11 +787,10 @@
     'if(!b)return{ok:false,why:"no-send-btn"};var r=b.getBoundingClientRect();' +
     'return{ok:true,x:r.left+r.width/2,y:r.top+r.height/2}})()'
 
-  const JS_GENERIC_SCRAPE =
-    '(function(){var sels=["[data-message-author-role=assistant]","model-response","message-content",".font-claude-message"];' +
-    'var best=null;for(var i=0;i<sels.length;i++){var ns=document.querySelectorAll(sels[i]);' +
-    'if(ns.length){var n=ns[ns.length-1];var t=(n.innerText||"").trim();if(t){best=n;break}}}' +
-    'return{text:best?(best.innerText||""):""}})()'
+  // 通用抓取：同样必须用 textContent —— 引擎室常驻屏外，innerText 在无布局时是空串
+  // 通用抓取：同样必须用 textContent —— 引擎室常驻屏外，innerText 在无布局时是空串。
+  // 选「节点数会随轮次增长」的选择器，sendWeb 才能用 count 判断有没有新回答。
+  const JS_GENERIC_SCRAPE = JS_SCRAPE_ANSWER
 
   function webScripts(adapter) {
     if (adapter === 'gemini') return { fill: jsGeminiFill, send: JS_GEMINI_SEND_BTN, scrape: JS_GEMINI_SCRAPE }
@@ -758,71 +814,74 @@
   }
 
   // 网页模型发送：备好引擎室 webview → 填问题 → 真实点击发送 → 轮询抓回复
+  // 引擎室**永远停在屏外**（ensureSlot 造的 -9999px + visibility:visible + opacity:0）。
+  // 以前为了让 sendInputEvent 点得进去，这里必须把 webview 临时摆到面板位置上、盖一层
+  // 「引擎转接中…」遮罩、结束再收回去 —— 用户看到的就是一个不属于对话框的东西。现在
+  // 点击走 CDP（realClick → ctx.cdpClick），屏外照样送达，整段摆位与遮罩都删了（2026-11-09）。
+  // 仍然保留 focusWindow()：窗口不在前台时 guest 也收不到输入事件（2026-11-09 实测
+  // 「同一段代码，窗口失焦就跑不动、点完静默无反应」）。用户此刻正在面板里敲回车，
+  // 窗口本来就该在前台，这一次聚焦不会打断他。
   async function sendWeb(eng, text, aiRow) {
     const cfg = readList().find(w => w.id === eng.itemId)
     if (!cfg) throw new Error('模型清单里找不到「' + eng.name + '」')
     const s = ensureSlot({ id: eng.itemId, url: cfg.url })
     const js = webScripts(eng.adapter)
-    // 被遮挡窗口的 guest 输入路由停摆（真实点击会全部丢失）——驱动前先置前窗口
     try { window.shellBridge.focusWindow() } catch (_e) {}
     await waitSlotLoaded(s, 12000)
-    await new Promise(r => setTimeout(r, 400))
-    // 驱动期间必须「真在屏上」：visibility:hidden / -9999px / opacity:0 三种隐藏态，
-    // sendInputEvent 真实点击全部路由不进 guest（2026-10-20 实测三连拒）——
-    // 最终解法 = slot 全可见 + 原位盖品牌遮罩（z 206）：用户看遮罩，guest 全权重输入
-    const savedCss = s.wrap.style.cssText
-    Object.assign(s.wrap.style, { visibility: 'visible', opacity: '1', pointerEvents: 'none' })
-    // 显式贴 host 区（引擎室 webview 只在驱动瞬间占用面板区域，其余时间永远在屏外）
-    if (ui) {
-      const hr = ui.host.getBoundingClientRect()
-      Object.assign(s.wrap.style, { left: hr.left + 'px', top: hr.top + 'px', width: hr.width + 'px', height: hr.height + 'px' })
+    // 共享标签 / 划词引用 → 摘要文本直接并进问题（不再上传整页源码：附件编排慢且脆，
+    // 一个 1.5MB HTML 对 8K 上下文的模型也是纯浪费）。摘要 ~6K 字/页，稳。
+    // 无绑定也可能有划词引用 → 这里不再用 bindings.length 做前置判断
+    const blk = await ctxBlockForPrompt()
+    if (blk) text = blk + text
+    const fill = await s.wv.executeJavaScript(js.fill(text), false)
+    if (!fill || !fill.ok) throw new Error('填入失败：' + (fill && fill.why))
+    // 发送键常常是「编辑器有内容才出现」的（Gemini 就是），也可能因为上一条还在生成
+    // 而暂时变成「停止」。所以这里轮询 2 秒等它出现，并把内部原因翻成人话。
+    let btn = null
+    for (let i = 0; i < 20; i++) {
+      btn = await s.wv.executeJavaScript(js.send, false).catch(() => null)
+      if (btn && btn.ok) break
+      if (btn && btn.why === 'still-busy') throw new Error('上一个问题还在生成，等它结束再发')
+      await new Promise(r => setTimeout(r, 100))
     }
-    const cover = document.createElement('div')
-    cover.style.cssText = 'position:fixed;z-index:calc(var(--z-panel-web) + 2);background:var(--ol-bg);display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--ol-text-tertiary);border-radius:10px'
-    cover.textContent = '引擎转接中…'
-    document.body.appendChild(cover)
-    const coverFit = () => {
-      if (!ui) return
-      const r = ui.host.getBoundingClientRect()
-      Object.assign(cover.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' })
+    if (!btn || !btn.ok) {
+      const why = btn && btn.why
+      if (why === 'send-disabled') throw new Error('发送按钮是灰的：编辑器的内容没被站点接受，重试一次')
+      throw new Error('找不到发送按钮（页面上共 ' + ((btn && btn.total) || 0) + ' 个按钮，可见 ' +
+        ((btn && btn.visible) || 0) + ' 个都没有 send 语义，该站点可能还没适配）')
     }
-    coverFit()
-    try {
-      // 共享标签 / 划词引用 → 摘要文本直接并进问题（不再上传整页源码：附件编排慢且脆，
-      // 一个 1.5MB HTML 对 8K 上下文的模型也是纯浪费）。摘要 ~6K 字/页，稳。
-      // 无绑定也可能有划词引用 → 这里不再用 bindings.length 做前置判断
-      const blk = await ctxBlockForPrompt()
-      if (blk) text = blk + text
-      const fill = await s.wv.executeJavaScript(js.fill(text), false)
-      if (!fill || !fill.ok) throw new Error('填入失败：' + (fill && fill.why))
-      await new Promise(r => setTimeout(r, 400))
-      const btn = await s.wv.executeJavaScript(js.send, false)
-      if (!btn || !btn.ok) throw new Error('找不到发送按钮（该站点可能还没适配）')
-      await realClick(s.wv, btn.x, btn.y)
-      // 轮询抓回复：文本增长中持续渲染，连续 4 轮（1.4s）不变且非空 → 完成
-      let last = '', stable = 0, first = null
-      for (let i = 0; i < 340; i++) {
-        await new Promise(r => setTimeout(r, 350))
-        const sc = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
-        const t = sc ? (sc.text || '').trim() : ''
-        if (t && t !== last) {
-          if (first === null) first = Date.now()
-          last = t
-          stable = 0
-          setAiText(aiRow, t, true)
-        } else if (t) {
-          stable++
-          if (stable >= 4 && Date.now() - first > 1500) break
-        }
-      }
-      setAiText(aiRow, last, false)
-      if (last) chatPush(eng.id, { role: 'ai', text: last, ts: Date.now() })
-      else throw new Error('未抓到回复（页面结构可能变了）')
-      if (liveAct) liveAct.done('已生成 ' + last.length + ' 字')
-    } finally {
-      s.wrap.style.cssText = savedCss
-      cover.remove()
+    // 发送前记下「上一轮回答的正文」。**判据不是节点数、也不是打标记**（两种都实测失败：
+    // Gemini 只有一个 .response-container 且 Angular 复用该节点），而是「停止回答」按钮：
+    // 点击后它会从「发送」变成「停止回答」，生成完再变回来。所以只认「先 busy、后不 busy
+    // 且正文非空」这条边沿；baseText 只用来挡掉「站点根本没接住这次点击」时抓到旧答案。
+    const base = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
+    const baseText = (base && base.text) || ''
+    await realClick(s.wv, btn.x, btn.y)
+    // 阶段一：等站点真的开始生成（busy 由 false 变 true），最多 6 秒
+    let started = false
+    for (let i = 0; i < 30; i++) {
+      await new Promise(r => setTimeout(r, 200))
+      const sc = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
+      if (sc && sc.busy) { started = true; break }
     }
+    // 有些站点没有「停止」按钮（通用适配器就是猜的），识别不到 busy 不算失败，
+    // 退回到「正文变化」判断即可，别把一个可用的站点判死。
+    void started
+    // 阶段二：等生成结束（busy 变 false）并拿到正文；正文变化中就持续刷新预览
+    let last = '', stable = 0
+    for (let i = 0; i < 600; i++) {
+      await new Promise(r => setTimeout(r, 350))
+      const sc = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
+      if (!sc) continue
+      const t = (sc.text || '').trim()
+      if (t && t !== baseText && t !== last) { last = t; stable = 0; setAiText(aiRow, t, true) }
+      else if (t && t === last) stable++
+      if (!sc.busy && last && stable >= 3) break
+    }
+    setAiText(aiRow, last, false)
+    if (last) chatPush(eng.id, { role: 'ai', text: last, ts: Date.now() })
+    else throw new Error('未抓到回复（页面结构可能变了）')
+    if (liveAct) liveAct.done('已生成 ' + last.length + ' 字')
   }
 
   async function sendMessage() {
@@ -970,9 +1029,14 @@
     let s = slots.get(cfg.id)
     if (s) return s
     const wrap = document.createElement('div')
-    // 隐藏用 visibility 而非 display:none（视口冻结教训，2026-10-15）：display:none 下 attach
-    // 会让 guest 以退化尺寸定型且后续 resize 不再传播；visibility 下元素保有真实布局盒
-    wrap.style.cssText = 'position:fixed;left:-9999px;top:0;width:800px;height:600px;visibility:hidden;overflow:hidden;border-radius:10px;background:#fff;pointer-events:none;z-index:var(--z-panel-web)'
+    // 隐藏用「挪出屏幕 + opacity:0」而非 display:none / visibility:hidden：
+    //  · display:none 下 attach 会让 guest 以退化尺寸定型，后续 resize 不再传播（2026-10-15）；
+    //  · visibility:hidden 更糟 —— Chromium 会把这类 webview 判定为「不可见渲染帧」，
+    //    CDP 的 Input 域事件被整批丢弃，点击静默无效（2026-11-09 逐项对照实测：
+    //    offscreen+visible→送达 / offscreen+opacity:0→送达 / offscreen+visibility:hidden→零送达）。
+    // 所以这里必须是 visibility:visible + opacity:0 + 屏幕外：保住真实布局盒，又让
+    // 输入事件照常可达。用户永远看不到它（在 -9999px 外，且鼠标穿透）。
+    wrap.style.cssText = 'position:fixed;left:-9999px;top:0;width:800px;height:600px;visibility:visible;opacity:0;overflow:hidden;border-radius:10px;background:#fff;pointer-events:none;z-index:var(--z-panel-web)'
     const wv = document.createElement('webview')
     // 显式撑满 wrap：webview 是 replaced element，无显式宽高会塌回 300×150 默认值
     wv.style.cssText = 'width:100%;height:100%'
