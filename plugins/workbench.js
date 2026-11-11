@@ -1273,7 +1273,12 @@
 
   // ===== 持久 webview 层（创建一次，永不 reparent / destroy）=====
   function ensureLayer() {
-    if (layer) return layer
+    // 层可能已经不在文档里（面板重新启用、宿主重建、外部脚本动过 DOM）：直接复用
+    // 那个游离的 div 会让后面的 wrap 全挂到一个没人认领的节点上 —— webview 于是
+    // 「不在文档里」，executeJavaScript 一律抛 "must be attached to the DOM"，
+    // 而 slots 里的条目仍然存在、ensureSlot 直接返回它，形成死锁（2026-11-11 实测）。
+    if (layer && layer.isConnected) return layer
+    if (layer) { try { layer.remove() } catch (_e) {} layer = null }
     layer = document.createElement('div')
     layer.id = 'wb-layer'
     // 层级条款（2026-10-21）：网页在面板内 → --z-panel-web(310)，必须低于侧边栏(500)。
@@ -1285,7 +1290,11 @@
 
   function ensureSlot(cfg) {
     let s = slots.get(cfg.id)
-    if (s) return s
+    // 只认「活着的」条目：层被重建 / 面板重开之后，Map 里可能躺着已脱离文档的旧 wrap，
+    // 直接返回它等于把后续所有 executeJavaScript 都送给一个不在 DOM 里的 webview
+    // （表现就是 "The WebView must be attached to the DOM…"）。先验活，再决定复用或重建。
+    if (s && s.wrap && s.wrap.isConnected && s.wv && s.wv.isConnected) return s
+    if (s) { try { s.wv.stop() } catch (_e) {} ; try { s.wrap.remove() } catch (_e) {} ; slots.delete(cfg.id) }
     const wrap = document.createElement('div')
     // 隐藏用「挪出屏幕 + opacity:0」而非 display:none / visibility:hidden：
     //  · display:none 下 attach 会让 guest 以退化尺寸定型，后续 resize 不再传播（2026-10-15）；
@@ -1300,6 +1309,13 @@
     wv.style.cssText = 'width:100%;height:100%'
     wv.setAttribute('useragent', UA)
     wv.setAttribute('allowpopups', '')   // 登录/OAuth 弹窗
+    // 屏外常驻的 webview 会被 Chromium 判为后台并节流：rAF 掉到 ~1 Hz，渲染管线基本停摆
+    // → 消息发得出去、正文永远不落地（2026-11-11 实测：3 秒 3~4 帧 vs 壳层 361 帧）。
+    // 这一行是**必要条件之一**：只有在创建时带上它，运行期的
+    // setBackgroundThrottling(false) 才真正作用于渲染器；没有它，那条 IPC 返回
+    // ok:true 但 rAF 仍是 0（逐项对照实测：带 pref + unthrottle → 3 秒 370~480 帧；
+    // 不带 pref + 同样 unthrottle → 0 帧）。缺一不可，别删。
+    wv.setAttribute('webpreferences', 'backgroundThrottling=no')
     // 首次加载只能靠 src 属性：新建的 webview 还没 attach / 没 dom-ready，loadURL 会直接抛
     // 「must be attached to the DOM」（2026-10-22 实测）。它带来的 ERR_ABORTED 拒绝
     // 由壳层 unhandledrejection 里的白名单兜住，不会弹「插件出现问题」。
