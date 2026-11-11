@@ -45,6 +45,8 @@ contextBridge.exposeInMainWorld('shellBridge', {
   // 那块不派发鼠标事件，侧边栏收回判定只能靠这条通道读实际位置
   cursorPos: () => ipcRenderer.invoke('win-cursor'),
   dshAsk: (prompt) => ipcRenderer.invoke('dsh-ask', prompt),
+  // headless 问答的可选模型（从本机 dsh profile 读，不联网）：设置页「默认模型」用它
+  dshModels: () => ipcRenderer.invoke('dsh-models'),
   // ===== 本机配置（2026-10-27）：仓库里不存个人路径/端点/密钥 =====
   // getConfig 永远不返回 apiKey（只有 hasKey），密钥不出主进程
   getConfig: () => ipcRenderer.invoke('config:get'),

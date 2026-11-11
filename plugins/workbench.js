@@ -300,6 +300,7 @@
   let curEngine = null
   let native = null        // { root, msgs, flow, ctxPill, input, send, plus, model, modelLabel }
   let busyEngine = null    // 正在生成的引擎 id
+  let busyTimer = null     // busyEngine 的超时兜底（见 sendMessage 里的看门狗）
   let gwSink = null        // 网关流式分片去向（当前 ai 消息行）
   // 任务岛（2026-10-26）：回答期间岛上有进度，结束时变绿收回。
   // 它是「正在跑」的唯一可见处——面板被收起后仍然看得见，这是重点
@@ -391,6 +392,7 @@
   // 页面引用行的链接图标（线性、跟 SPARK 同一套描边风格；不用 emoji 免得彩色方块）
   const WB_LINK_ICO = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1-1"/></svg>'
   const ICO = {
+    star: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l2.6 5.3 5.9.9-4.2 4.1 1 5.8-5.3-2.8-5.3 2.8 1-5.8L3.5 9.7l5.9-.9z"/></svg>',
     link: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 15l6-6"/><path d="M11 6l1-1a4 4 0 0 1 6 6l-1 1"/><path d="M13 18l-1 1a4 4 0 0 1-6-6l1-1"/></svg>',
     copy: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>',
     refresh: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>',
@@ -549,9 +551,33 @@
   function openModelMenu() {
     const list = engineList()
     if (!list.length) { ctx.notify('还没有模型 · 到 设置 → AI 工作台 里添加'); return }
+    const cur = list.find(e => e.id === curEngine) || null
     const items = [{ head: '选择模型' }]
     for (const e of list) {
-      items.push({ label: e.name, icon: engDot(e), check: e.id === curEngine, run: () => setEngine(e.id) })
+      // 默认模型在菜单里就标出来：以前只有设置页有那个单选，面板里完全看不出
+      // 「我下次打开会落在哪个模型上」，切来切去也不知道自己改的是什么（2026-11-10）。
+      items.push({
+        label: e.name + (e.isDefault ? '　默认' : ''),
+        icon: engDot(e),
+        check: e.id === curEngine,
+        run: () => setEngine(e.id),
+      })
+    }
+    // 「设为默认」放在当前模型那一行之外单独一条：它动的是**下次打开落在哪**，
+    // 不是「这一次用哪个」，两件事分开才不会让切换模型顺手改掉默认（2026-11-10）。
+    if (cur) {
+      items.push({ sep: true })
+      items.push({
+        label: cur.isDefault ? ('「' + cur.name + '」已经是默认') : ('把「' + cur.name + '」设为默认'),
+        icon: ICO.star,
+        check: !!cur.isDefault,
+        run: () => {
+          if (cur.isDefault) return
+          setDefault(cur.itemId)
+          ctx.notify('默认模型 · ' + cur.name)
+          openModelMenu()   // 重开菜单：勾选状态即时刷新
+        },
+      })
     }
     openMenu(items, native.model)
   }
@@ -797,6 +823,25 @@
     return { fill: jsGenericFill, send: JS_GENERIC_SEND_BTN, scrape: JS_GENERIC_SCRAPE }
   }
 
+  // 等引擎室页面**真的可见**（2026-11-10）。
+  // 为什么必须单独等：窗口不在前台时 Chromium 会把屏外 webview 的 document 判成 hidden，
+  // 此时输入框还能写（execCommand 不依赖前台）、CDP 点击也能送达，但**页面停止渲染**——
+  // 于是出现最迷惑的一种故障：消息发出去了、「停止回答」按钮也出现了，可正文永远不落地，
+  // 轮询白跑满 210 秒才报「未抓到回复」。实测（2026-11-10）只要窗口被系统判为后台，
+  // 引擎室必是 hidden；调 focusWindow() 让它回到前台后 1.5 秒内就变 visible、正文随即出现。
+  // 所以这里先等它可见再动手；等到超时就明确报错，不要让用户对着空白等三分钟。
+  async function waitGuestVisible(s, ms) {
+    if (!s || !s.wv) return true
+    const probe = 'document.visibilityState'
+    for (let i = 0; i < Math.ceil((ms || 5000) / 200); i++) {
+      const st = await s.wv.executeJavaScript(probe, false).catch(() => null)
+      if (st === 'visible') return true
+      if (i === 0) { try { window.shellBridge.focusWindow() } catch (_e) {} }
+      await new Promise(r => setTimeout(r, 200))
+    }
+    return false
+  }
+
   // 网页模型首次使用时 webview 可能还在加载：等 dom-ready（超时也继续，交给后面报错）
   async function waitSlotLoaded(s, ms) {
     if (!s || s.ready) return
@@ -828,6 +873,10 @@
     const js = webScripts(eng.adapter)
     try { window.shellBridge.focusWindow() } catch (_e) {}
     await waitSlotLoaded(s, 12000)
+    // 必须在「页面真的在渲染」的前提下才发送：hidden 的 guest 会把回复憋在渲染管线里
+    if (!await waitGuestVisible(s, 6000)) {
+      throw new Error('网页引擎没有回到前台，发出去了也收不到回复 · 点一下 OpenLoom 窗口再试')
+    }
     // 共享标签 / 划词引用 → 摘要文本直接并进问题（不再上传整页源码：附件编排慢且脆，
     // 一个 1.5MB HTML 对 8K 上下文的模型也是纯浪费）。摘要 ~6K 字/页，稳。
     // 无绑定也可能有划词引用 → 这里不再用 bindings.length 做前置判断
@@ -899,6 +948,18 @@
     setBusy(curEngine, true)
     liveName = eng.name || 'AI'
     liveAct = ctx.activity({ id: 'wb:' + curEngine, title: 'AI 正在回答', detail: liveName })
+    // 看门狗（2026-11-10）：**发送键被锁死是这张面板最难自救的故障** —— 只要有一次
+    // await 永远不返回（guest 被判 hidden 时的旧实现就是这样），busyEngine 会一直挂着，
+    // 输入框再也发不出去，用户只能重载整个壳层。这里按引擎给一个宽限上限，到点强制
+    // 收尾：先照实报错，再把发送键放开。上限取得比内部轮询都长，正常情况下永远不会触发。
+    const budget = eng.kind === 'dsh' ? 260000 : (eng.kind === 'api' ? 180000 : 240000)
+    clearTimeout(busyTimer)
+    busyTimer = setTimeout(() => {
+      if (!busyEngine) return
+      setBusy(busyEngine, false)
+      try { aiErr(aiRow, '等了 ' + Math.round(budget / 1000) + ' 秒还没收到回复，已放手 · 可以再发一次') } catch (_e) {}
+      if (liveAct && liveAct.state === 'running') liveAct.fail('超时')
+    }, budget)
     try {
       if (eng.kind === 'dsh') await sendDsh(text, aiRow)
       else if (eng.kind === 'api') await sendGw(text, aiRow)
@@ -910,6 +971,8 @@
     }
     // 引用是一发一清的：send* 内部才读 picked（拼 prompt），所以清在这里而不是发之前
     finally { picked = null; renderPick() }
+    clearTimeout(busyTimer)
+    busyTimer = null
     setBusy(curEngine, false)
   }
 
@@ -1131,6 +1194,8 @@
       ui = null
       native = null
       busyEngine = null
+      clearTimeout(busyTimer)
+      busyTimer = null
       gwSink = null
       for (const [, s] of [...slots]) {
         try { s.wv.stop() } catch (_e) {}

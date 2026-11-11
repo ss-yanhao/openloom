@@ -12,6 +12,7 @@ const zlib = require('zlib')
 const { spawn, execFileSync } = require('child_process')
 const { ElectronChromeExtensions } = require('electron-chrome-extensions')
 const { Vault, normHost } = require('./tools/vault')
+const dshHeadless = require('./tools/dsh-headless')
 
 let win = null
 let extensions = null
@@ -29,6 +30,7 @@ let findBarWcId = 0
 const CONFIG_DEFAULT = {
   dshBin: '',                        // 留空 = 自动探测（推荐）
   dshPort: '3080',
+  dshModel: '',                      // headless 问答用的模型，格式 "provider/model"；留空 = 自动挑一条能用的
   apiBase: '',                       // 例：https://your-gateway.example.com/v1
   apiKey: '',                        // 只写不读：config:get 永远不返回它
   apiModel: 'gemini-3.1-flash-lite',
@@ -271,24 +273,56 @@ ipcMain.handle('win-cursor', (e) => {
 //   gw-chat  —— 自建网关的 chat/completions 流式（付费模型）。端点与 key 都只从
 //               本机配置读（userData/openloom.config.json，仓库之外，绝不进仓库/前端/文档）
 const readGatewayKey = () => String(readConfig().apiKey || '')
-ipcMain.handle('dsh-ask', (_e, prompt) => {
+
+// dsh headless 一问一答（2026-11-10 修）。
+// 为什么不再是 `spawn(bin, ['headless', p])` 这么一行：headless profile 关着本地凭证、
+// 默认模型又是余额不足的 deepseek-official，直接跑必定 MISSING_CREDENTIAL 或 QUOTA。
+// 现在每次提问前按当前配置生成一份 patch（见 tools/dsh-headless.js 里的三条成因），
+// 并显式注入 PATH（dsh 是 `#!/usr/bin/env node`，主进程 PATH 里没有 node）。
+function askDshHeadless(prompt, opts) {
   const p = String(prompt || '').trim()
   if (!p) return Promise.resolve({ ok: false, error: '缺少 prompt' })
   const bin = dshBinPath()
   if (!bin) return Promise.resolve({ ok: false, error: '未检测到 DeepSeek Harness（可在 设置 · AI 工作台 指定程序路径）' })
+  const cfg = readConfig()
+  let patchFile = ''
+  let picked = null
+  try {
+    const built = dshHeadless.ensurePatchFile({ dshModel: (opts && opts.model) || cfg.dshModel })
+    patchFile = built.file
+    picked = built.picked
+  } catch (err) {
+    return Promise.resolve({ ok: false, error: '生成 dsh 补丁失败：' + err.message })
+  }
   return new Promise((resolve) => {
-    const cp = spawn(bin, ['headless', p], { timeout: 240000 })
+    const args = patchFile
+      ? ['--profile', 'headless', '--patch', patchFile, p]
+      : ['--profile', 'headless', p]
+    let cp = null
+    try {
+      cp = spawn(bin, args, { timeout: (opts && opts.timeout) || 240000, env: dshHeadless.spawnEnv(bin) })
+    } catch (err) {
+      return resolve({ ok: false, error: err.message })
+    }
     let so = '', se = ''
     cp.stdout.on('data', (c) => { so += c })
     cp.stderr.on('data', (c) => { se += c })
     cp.on('error', (err) => resolve({ ok: false, error: err.message }))
     cp.on('close', () => {
       const answer = so.trim()
-      if (answer) resolve({ ok: true, answer })
-      else resolve({ ok: false, error: (se.trim().split('\n').filter(Boolean).pop() || 'DeepSeek Harness 无输出') })
+      if (answer) return resolve({ ok: true, answer, model: picked ? picked.provider + '/' + picked.model : '' })
+      const diag = se.trim().split('\n').filter(Boolean).pop() || 'DeepSeek Harness 无输出'
+      // 把最常见的两种英文诊断翻成人话，其余原样透出（原文比我的转述精确）
+      let hint = diag
+      if (/MISSING_CREDENTIAL/.test(diag)) hint = 'dsh 读不到本机 key：' + diag
+      else if (/Insufficient Balance/i.test(diag)) hint = '默认模型所在账号余额不足，换一条默认模型：' + diag
+      else if (/NO_ADAPTER/.test(diag)) hint = '这条模型在当前 profile 里没有适配器，换一条默认模型：' + diag
+      else if (/No such file or directory/.test(diag) && /node/.test(diag)) hint = '找不到 node：' + diag
+      resolve({ ok: false, error: hint })
     })
   })
-})
+}
+ipcMain.handle('dsh-ask', (_e, prompt) => askDshHeadless(prompt))
 // ===== DeepSeek Harness 启动器（plugins/dsh-launcher.js 的主进程底座）=====
 // 任务列表的真名与状态来自 dsh 自己的两份本地数据（2026-10-26 重写）：
 //   ① storages/session_projcache/sessions/<sid>.json —— dsh 的「会话投影缓存」，
@@ -551,7 +585,7 @@ ipcMain.handle('dsh-spawn', (_e, profile) => {
     const bin = dshBinPath()
     if (!bin) return { ok: false, error: '未检测到 DeepSeek Harness（可在 设置 · AI 工作台 指定程序路径）' }
     const out = fs.openSync('/tmp/dsh-web-launch.log', 'a')
-    const cp = spawn(bin, ['web', '--port', dshPort()], { detached: true, stdio: ['ignore', out, out], env: process.env })
+    const cp = spawn(bin, ['web', '--port', dshPort()], { detached: true, stdio: ['ignore', out, out], env: dshHeadless.spawnEnv(bin) })
     cp.unref()
     return { ok: true, pid: cp.pid }
   } catch (err) { return { ok: false, error: err.message } }
@@ -577,16 +611,31 @@ function configView() {
     dshFound: found,
     dshAuto: !!found && !c.dshBin,   // true = 自动探测到的（用户没指定）
     dshPort: dshPort(),
+    dshModel: c.dshModel,
     apiBase: c.apiBase,
     apiModel: c.apiModel,
     hasKey: !!c.apiKey,
   }
 }
 ipcMain.handle('config:get', () => configView())
+ipcMain.handle('dsh-models', () => {
+  // 可选模型清单只从本机 profile 读（不联网）：设置页的「默认模型」下拉用它。
+  try {
+    const list = dshHeadless.listModels()
+    const cur = String((readConfig().dshModel) || '')
+    const built = dshHeadless.buildPatch({ dshModel: cur })
+    return {
+      ok: true,
+      models: list,
+      current: built.picked ? built.picked.provider + '/' + built.picked.model : '',
+      pickedByUser: !!cur,
+    }
+  } catch (err) { return { ok: false, error: err.message, models: [] } }
+})
 ipcMain.handle('config:set', (_e, patch) => {
   const p = patch || {}
   const next = {}
-  for (const k of ['dshBin', 'dshPort', 'apiBase', 'apiModel']) {
+  for (const k of ['dshBin', 'dshPort', 'dshModel', 'apiBase', 'apiModel']) {
     if (typeof p[k] === 'string') next[k] = p[k].trim()
   }
   // 密钥只写不读：留空 = 保持原值，显式 clearKey 才清空（避免误触把 key 抹掉）
@@ -2678,24 +2727,12 @@ async function ctrlHandle(req, res) {
       case '/dsh': {
         // 本地 DeepSeek Harness 一问一答：dsh headless（诊断走 stderr，答案走 stdout）。
         // 多轮对话由调用方把历史拼进 prompt（headless 的 --session-id 只收留已有的持久会话）。
+        // 与 IPC 那条走同一个函数：patch 生成、PATH 注入、诊断翻译都在那里，别写第二份。
         const prompt = String(body.prompt || '').trim()
         if (!prompt) return ctrlJSON(res, 400, { ok: false, error: '缺少 prompt' })
-        const out = await new Promise((resolve, reject) => {
-          const bin = dshBinPath()
-          if (!bin) return reject(new Error('未检测到 DeepSeek Harness'))
-          const cp = spawn(bin, ['headless', prompt], { timeout: 240000 })
-          let so = '', se = ''
-          cp.stdout.on('data', (c) => { so += c })
-          cp.stderr.on('data', (c) => { se += c })
-          cp.on('error', reject)
-          cp.on('close', () => resolve({ so, se }))   // timeout 到点 Node 自动 SIGTERM，随后走 close
-        })
-        const answer = out.so.trim()
-        if (!answer) {
-          const diag = out.se.trim().split('\n').filter(Boolean).pop() || 'dsh 无输出'
-          return ctrlJSON(res, 200, { ok: false, error: diag })
-        }
-        return ctrlJSON(res, 200, { ok: true, answer })
+        const r = await askDshHeadless(prompt)
+        if (!r.ok) return ctrlJSON(res, 200, { ok: false, error: r.error })
+        return ctrlJSON(res, 200, { ok: true, answer: r.answer, model: r.model || '' })
       }
       case '/dsh-event': {
         // dsh-openloom-bridge 插件实时推送（approval/asked 等）。

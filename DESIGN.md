@@ -875,6 +875,55 @@ OpenLoom 走 `tools/chrome-import.js`（零依赖只读搬运，见下节）。
 
 **验收**：连续两轮发送都拿到正文（`QA`、`DONE`），遮罩零出现，引擎室全程 `left:-9999px`。
 
+### 三条管路各自的断点（2026-11-10，yanhao 报「管路不通」）
+
+用户一句话说了三个故障：「Gemini 长时间无响应，dsh 直接报错（插件中要可以设置默认用哪个模型）」。
+拆开看是三条**互不相干**的通路各坏了一处，不是同一个 bug。
+
+**① 网页引擎：页面被判 hidden 就永远没有正文。** 上一节保证了「点击送得进屏外 guest」，
+但没保证「客页在渲染」。窗口不在前台时 Chromium 把屏外 webview 的 `document.visibilityState`
+判成 `hidden`，此时 `execCommand` 仍能写入、CDP 点击仍能送达、**「停止回答」按钮也会出现**——
+唯独渲染管线停摆，`.markdown` 永远不落地。于是轮询白跑满 210 秒才报「未抓到回复」，
+而用户看到的是「发出去了、没回复」。修法是 `sendWeb` 在发送前 `await waitGuestVisible(s, 6000)`
+（200ms 轮询 guest 自己的 `document.visibilityState`，第一次读不到就 `focusWindow()`），
+等到超时就明说「网页引擎没有回到前台 · 点一下 OpenLoom 窗口再试」，不再让人对着空白等三分钟。
+
+实测证据：`sendWeb` 卡住时 guest 自报 `{vis:"hidden", hidden:true}`、壳层自报 `{vis:"visible", foc:false}`；
+调 `focusWindow()` 后 1.5 秒 guest 变 `{hidden:false, vis:"visible"}`，`busy` 随即转 false、正文出现。
+workbench.js 里那句注释是对的：**CDP 点击要求 wrap 可见，页面渲染要求窗口在前台，这是两条独立的限制。**
+
+**② 看门狗：发送键必须能自己回弹。** `busyEngine` 一旦被某个永不返回的 `await` 挂住，
+输入框再也发不出去，用户只能重载整个壳层——这才是「管路不通」体验上最难受的部分。
+`sendMessage` 现在按引擎挂预算（dsh 260s / 网关 180s / 网页 240s，都比内部轮询长，正常永不触发），
+到点强制 `setBusy(false)` + 如实报错 + `liveAct.fail('超时')`；`finally` 与 `deactivate()` 都清定时器。
+
+**③ dsh 通路：headless profile 关着凭证、默认模型余额不足、主进程 PATH 里没有 node。**
+三个坑叠在一起，报出来的却只有一句 `MISSING_CREDENTIAL`，看着像「没配 key」，其实 key 好好躺在
+`~/.dsh/.credentials.yaml` 里。见 `tools/dsh-headless.js` 文件头的完整拆解：运行时从用户自己的
+`~/.dsh/profiles/web/cordis.patch.yml` 里抄出 `llm-pi-ai` 整段（**不写进仓库**：那是本机的网关地址
+与模型清单）+ 打开 `credentials` + 把 `agent-default-model` 指到一条真能用的上，落成
+`<userData>/dsh-headless-patch.yml` 后 `--patch` 进去；`spawnEnv(bin)` 顺手把 node 所在目录补进 PATH。
+
+**④ 默认模型：面板里就能改，不用绕去设置页。** 以前只有设置页有 `isDefault` 单选，
+面板的模型菜单完全看不出「下次打开会落在哪个模型上」。现在菜单每项标「默认」，
+末尾一条「把「X」设为默认」（`ICO.star`）。它动的是**下次打开落在哪**，与「这一次用哪个」
+分开，所以不会让切换模型顺手改掉默认。设置页另有「默认模型」下拉，选项来自
+`ipcMain.handle('dsh-models')`（只读本机 profile，不联网），留空即「自动挑一条」。
+
+**验收**（全部离线：不向任何真实厂商站点发请求，用户明确要求，见下）：
+- 网页引擎用 `/tmp/wbfake/index.html` 复刻真实契约——有内容才出现「发送」、「停止回答」按**节点增删**
+  而非 `display:none`、生成期间 `.markdown` 不存在、`.response-container` 从头到尾只有一个。
+  `sendAs('web:fake', …)` 后 4.0 秒拿到正文，`disabled:false`、`busy:false`、无 `.wb-err`。
+- dsh：`dshAsk('只回复两个字：OK')` → `{ok:true, model:"auto/auto", answer:"OK"}`；
+  设置页把默认模型改成 `auto/glm-4.7` 后再问 → `{ok:true, model:"auto/glm-4.7"}`。
+- 面板菜单点「设为默认」→ `list` 里只有被点那条 `isDefault:true`，菜单重开后显示「…已经是默认」。
+
+> **验证纪律（2026-11-10 起，硬性）**：不许拿用户的真实厂商账号做反复试探。此前用
+> 「只回复一个词：XXX」连测十几轮，在风控眼里正是自动化探测特征，账号侧已经出现
+> 「拒绝回复指令」的对话标题。**网页引擎一律用本地假页面验，dsh 一律走命令行，
+> 只有「你实际问一句」这一步留给用户自己。** 顺带：假页面的 `display:none` 会让 busy 判据
+> 永远为 true —— 假页面必须复刻「节点移除」而不是「隐藏」，否则测的是假页面自己的 bug。
+
 ## 从 Chrome 搬数据（2026-10-22 落地 v1，tools/chrome-import.js）
 
 **先纠正一个期待**：没有「实时同步」。Chrome 的数据是本地 profile 里的文件 + 系统钥匙串里的

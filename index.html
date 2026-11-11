@@ -937,7 +937,10 @@
   }
 
   /* —— 控件：只有四件（开关 / 下拉 / 按钮 / 输入框），统一描边风 —— */
-  .set-row select {
+  /* .cfg-line 里的下拉是 2026-11-10 加的（设置 · AI 工作台 · 默认模型）：
+     它不在 .set-row 里，所以选择器要一起写上，否则那颗下拉是系统原生样子。 */
+  .set-row select,
+  .cfg-line select {
     appearance: none; -webkit-appearance: none;
     border: 0.5px solid var(--ol-line-strong); background-color: transparent;
     border-radius: var(--ol-radius-sm); padding: 5px 24px 5px 9px;
@@ -947,8 +950,10 @@
     background-repeat: no-repeat; background-position: right 8px center;
     transition: border-color var(--ol-dur-instant);
   }
-  .set-row select:hover { border-color: var(--ol-text-tertiary); }
-  .set-row select:focus { border-color: var(--ol-accent); box-shadow: 0 0 0 3px var(--ol-accent-ring); }
+  .set-row select:hover,
+  .cfg-line select:hover { border-color: var(--ol-text-tertiary); }
+  .set-row select:focus,
+  .cfg-line select:focus { border-color: var(--ol-accent); box-shadow: 0 0 0 3px var(--ol-accent-ring); }
   .set-btn {
     border: 0.5px solid var(--ol-line-strong); border-radius: var(--ol-radius-sm);
     padding: 5px 10px; font-family: inherit; font-size: var(--ol-text-sm); line-height: 1.4;
@@ -7493,6 +7498,32 @@
         })
         portInp.classList.add('narrow')   // 端口就 4 位，别拉满整行
         p.append(line('程序', pathInp, pick), line('端口', portInp), note)
+        // 默认模型（2026-11-10）：headless 问答走哪条通路。
+        // 选项来自本机 dsh profile（shellBridge.dshModels 只读文件、不联网），
+        // 因为「能用哪条」取决于你自己配了哪些 provider —— 写死一份清单必然过期。
+        const modelRow = document.createElement('div'); modelRow.className = 'cfg-line'
+        const modelKey = document.createElement('span'); modelKey.className = 'k'; modelKey.textContent = '默认模型'
+        const modelSlot = document.createElement('span'); modelSlot.className = 'cfg-slot'
+        modelSlot.textContent = '读取本机模型清单…'
+        modelRow.append(modelKey, modelSlot)
+        const modelNote = document.createElement('div'); modelNote.className = 'cfg-note'
+        modelNote.textContent = '留空则由 OpenLoom 自己挑一条能用的'
+        p.append(modelRow, modelNote)
+        shellBridge.dshModels().then((r) => {
+          modelSlot.textContent = ''
+          const pairs = [['', '自动挑一条']]
+          for (const m of ((r && r.models) || [])) pairs.push([m, m])
+          const sel = mkSelect(pairs, (cfg && cfg.dshModel) || '', async (v) => {
+            cfg = await shellBridge.setConfig({ dshModel: v }).catch(() => cfg)
+            modelNote.textContent = v ? ('已保存 · 本地问答走 ' + v) : '已保存 · 自动挑一条'
+            paint()
+          })
+          modelSlot.appendChild(sel)
+          if (r && !r.models.length) modelNote.textContent = '本机 dsh profile 里没读到模型清单 · 先确认 dsh 装好了'
+        }).catch(() => {
+          modelSlot.textContent = '读取失败'
+          modelNote.textContent = '读不到本机 dsh profile，问答仍会自己挑一条能用的'
+        })
         const tip = document.createElement('div'); tip.className = 'cfg-note'
         tip.textContent = '登录态是 24h cookie：换机器或清过 cookie 后，第一次要用启动日志里的一次性链接换一次（/tmp/dsh-web-launch.log）'
         p.appendChild(tip)
