@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>本地假引擎</title>
+<style>
+ body{font:14px/1.6 -apple-system,sans-serif;margin:0;padding:24px;max-width:720px}
+ .ql-editor{min-height:56px;border:1px solid #ccc;border-radius:8px;padding:8px}
+ #resp{white-space:pre-wrap}
+ .btnbar{display:flex;gap:8px;margin-top:8px}
+ button{padding:6px 12px;border-radius:8px;border:1px solid #bbb;background:#f6f6f6;cursor:pointer}
+ .markdown{padding:12px;border-radius:8px;background:#f3f7ff;margin-top:12px}
+</style></head>
+<body>
+<h3>本地假引擎（离线，模拟网页引擎站的 DOM 契约）</h3>
+<div class="ql-editor" contenteditable="true" spellcheck="false"></div>
+<div class="btnbar"></div>
+<div id="resp"></div>
+<script>
+// 契约（照 Gemini 实测行为复刻）：
+//  1) 编辑器有内容 → 出现一个 aria-label="发送" 的按钮；空 → 它消失
+//  2) 点发送 → 发送键消失、「停止回答」按钮**被插入 DOM**，并新建一个空的 .response-container
+//  3) delayMs 后「停止回答」**从 DOM 移除**，.markdown 一次性落地
+// 注意：busy 判据读的是「DOM 里有没有 aria-label 含停止/stop 的按钮」，
+// 所以第 3 步必须是移除节点，而不是 display:none —— 隐藏节点会让 busy 永远为 true。
+const ed = document.querySelector('.ql-editor')
+const bar = document.querySelector('.btnbar')
+const resp = document.getElementById('resp')
+const P = new URLSearchParams(location.search)
+window.__delay = P.get('delay') || 'default'
+const DELAY = Number(P.get('delay') || 2500)
+const FAIL = P.get('fail') === '1'      // fail=1：复刻「正文永不落地」的假死
+let n = 0
+
+const sendBtn = document.createElement('button')
+sendBtn.setAttribute('aria-label', '发送')
+sendBtn.textContent = '发送'
+sendBtn.style.display = 'none'
+bar.appendChild(sendBtn)
+
+const sync = () => { sendBtn.style.display = ed.textContent.trim() ? '' : 'none' }
+ed.addEventListener('input', sync)
+
+sendBtn.onclick = () => {
+  const q = ed.textContent.trim()
+  if (!q) return
+  ed.textContent = ''
+  sendBtn.style.display = 'none'
+  const stopBtn = document.createElement('button')
+  stopBtn.setAttribute('aria-label', '停止回答')
+  stopBtn.textContent = '停止'
+  bar.appendChild(stopBtn)
+  const box = document.createElement('div')
+  box.className = 'response-container'
+  const md = document.createElement('div')
+  box.appendChild(md)
+  resp.appendChild(box)
+  n++
+  setTimeout(() => {
+    stopBtn.remove()
+    if (FAIL) return                       // 停止键消失、正文却永不落地
+    md.className = 'markdown'
+    md.textContent = '本地回答 #' + n + '：收到「' + q + '」，这是离线假页面的回复正文。'
+    box.appendChild(document.createElement('div')).className = 'buttons-container'
+    sync()
+  }, DELAY)
+}
+window.__probe = () => ({
+  rc: document.querySelectorAll('.response-container').length,
+  md: document.querySelectorAll('.markdown').length,
+  busy: [...document.querySelectorAll('button')].some(b => /停止|stop/i.test(b.getAttribute('aria-label')||'')),
+  ed: ed.textContent,
+  vis: document.visibilityState,
+})
+</script>
+</body></html>

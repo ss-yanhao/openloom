@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>本地假 ChatGPT 引擎</title>
+<style>
+ body{font:14px/1.6 -apple-system,sans-serif;margin:0;padding:24px;max-width:760px;background:#fff}
+ #prompt-textarea{min-height:56px;border:1px solid #ccc;border-radius:8px;padding:8px;outline:none}
+ .btnbar{display:flex;gap:8px;margin-top:8px}
+ button{padding:6px 12px;border-radius:8px;border:1px solid #bbb;background:#f6f6f6;cursor:pointer}
+ #thread{margin-top:16px}
+ .group{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}
+ .group.user-message{align-items:flex-end}
+ .MarkdownRoot-abc123{padding:10px 12px;border-radius:10px;white-space:pre-wrap}
+ .group.user-message .MarkdownRoot-abc123{background:#eef3ff}
+ .group.assistant .MarkdownRoot-abc123{background:#f7f7f8}
+ .block-BQZwFn{min-width:0}
+</style></head>
+<body>
+<h3>本地假 ChatGPT 引擎（离线，复刻 ChatGPT 的 DOM 契约）</h3>
+<div id="prompt-textarea" class="ProseMirror" contenteditable="true" spellcheck="false"></div>
+<div class="btnbar"></div>
+<div id="thread"></div>
+<script>
+// 契约（照 2026-11-11 对 ChatGPT 实测的 DOM 复刻）：
+//  1) 编辑器是 #prompt-textarea[contenteditable]（generic fill 的第一个选择器）
+//  2) 有内容才出现 aria-label="发送" 的按钮（generic send 认 aria-label）
+//  3) 点发送 → 立刻在 .group.user-message 里放一条 MarkdownRoot（用户消息）
+//     → 同时在 .group.assistant 里放一个空的 MarkdownRoot，随后**分段追加文本**（流式）
+//  4) 全程**没有**「停止回答」按钮 → busy 判据恒为 false（这是 ChatGPT 的真实情况）
+//  5) 助手正文和用户消息都叫 MarkdownRoot，只能靠祖先 class 含 user-message 区分
+const ed = document.getElementById('prompt-textarea')
+const bar = document.querySelector('.btnbar')
+const thread = document.getElementById('thread')
+const P = new URLSearchParams(location.search)
+window.__delay = P.get('delay') || 'default'
+const DELAY = Number(P.get('delay') || 1500)   // 每段流式文本之间的间隔
+
+const sendBtn = document.createElement('button')
+sendBtn.setAttribute('aria-label', '发送')
+sendBtn.textContent = '发送'
+sendBtn.style.display = 'none'
+bar.appendChild(sendBtn)
+const sync = () => { sendBtn.style.display = ed.textContent.trim() ? '' : 'none' }
+ed.addEventListener('input', sync)
+
+let n = 0
+sendBtn.onclick = () => {
+  const q = ed.textContent.trim()
+  if (!q) return
+  ed.textContent = ''
+  sync()
+  n++
+  // 用户消息：.group.user-message > .MarkdownRoot
+  const ug = document.createElement('div')
+  ug.className = 'group user-message'
+  const um = document.createElement('div')
+  um.className = 'MarkdownRoot-abc123'
+  um.textContent = q
+  ug.appendChild(um)
+  thread.appendChild(ug)
+  // 助手消息：.group.assistant > .block > .MarkdownRoot（先空，再流式追加）
+  const ag = document.createElement('div')
+  ag.className = 'group assistant'
+  const blk = document.createElement('div')
+  blk.className = 'block-BQZwFn'
+  const am = document.createElement('div')
+  am.className = 'MarkdownRoot-abc123'
+  blk.appendChild(am)
+  ag.appendChild(blk)
+  thread.appendChild(ag)
+  const parts = ['本地 ChatGPT 式回答 #' + n + '：', '收到「' + q + '」。', '这是离线假页面的回复正文，', '它分四段流式落地，', '并且全程没有停止按钮。']
+  let i = 0
+  const step = () => {
+    if (i >= parts.length) return
+    am.textContent += parts[i++]
+    setTimeout(step, DELAY)
+  }
+  step()
+}
+window.__probe = () => ({
+  mdRoot: document.querySelectorAll('[class*=MarkdownRoot]').length,
+  assistant: [...document.querySelectorAll('[class*=MarkdownRoot]')].filter(x => {
+    for (let p = x; p; p = p.parentElement) if (/user-message/.test(typeof p.className === 'string' ? p.className : '')) return false
+    return true
+  }).length,
+  busy: [...document.querySelectorAll('button')].some(b => /停止|stop/i.test(b.getAttribute('aria-label') || '')),
+  ed: ed.textContent,
+})
+</script>
+</body></html>
