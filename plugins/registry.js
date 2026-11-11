@@ -183,6 +183,9 @@
       // 真实受信点击（主进程 CDP Input 域，isTrusted=true）：屏外 / 隐藏的 webview 也送达，
       // sendInputEvent 做不到 —— AI 工作台的引擎室靠这条常驻屏外（2026-11-09）
       cdpClick: (wcId, x, y) => (host.cdpClick ? host.cdpClick(wcId, x, y) : Promise.resolve({ ok: false })),
+      // 关掉某 webContents 的后台节流（2026-11-11）：屏外 webview 被节流时渲染管线停摆，
+      // 正文永远不落地。运行期生效，不需要重建 webview（webpreferences 只在 attach 时读）。
+      unthrottle: (wcId) => (host.unthrottle ? host.unthrottle(wcId) : Promise.resolve({ ok: false })),
       sendToWebview: (wv, ch, ...args) => { host.sendToWebview && host.sendToWebview(wv, ch, ...args) },
       captureActive: (opts) => host.captureActive(opts),
       // 系统选目录（插件菜单「保存位置…」用）：{ ok, path } | { ok:false, canceled:true }

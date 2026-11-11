@@ -1671,6 +1671,20 @@
   .wb-err { color: var(--ol-danger); font-size: 12.5px; }
   .wb-caret { display: inline-block; width: 6px; height: 13px; background: var(--ol-accent); vertical-align: -2px; border-radius: 2px; animation: wbcaret .9s steps(2) infinite; }
   @keyframes wbcaret { 50% { opacity: 0; } }
+  /* 「正在思考」：发出去了但还没有正文的那段（网页引擎要等站点写完，可能几十秒）。
+     三个呼吸点 + 一句话，比空白行诚实得多；第一段正文一到就整块换掉。 */
+  .wb-think { display: inline-flex; align-items: center; gap: 7px; color: var(--ol-text-tertiary); }
+  .wb-think-dots { display: inline-flex; gap: 3px; }
+  .wb-think-dots i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; animation: wbthink 1.25s ease-in-out infinite; }
+  .wb-think-dots i:nth-child(2) { animation-delay: .16s; }
+  .wb-think-dots i:nth-child(3) { animation-delay: .32s; }
+  .wb-think-lbl { font-size: 12.5px; }
+  @keyframes wbthink { 0%, 70%, 100% { opacity: .28; transform: translateY(0); } 35% { opacity: 1; transform: translateY(-1px); } }
+  .wb-row.thinking .wb-spark { animation: wbspark 1.6s ease-in-out infinite; }
+  @keyframes wbspark { 0%, 100% { opacity: .5; } 50% { opacity: 1; } }
+  /* 用户按下停止后落在末尾的一句：不留红字，停止不是错误 */
+  .wb-stopped { display: inline-flex; align-items: center; gap: 5px; color: var(--ol-text-tertiary); font-size: 12px; }
+  .wb-stopped::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .6; }
 
   /* 底部 dock：共享胶囊（对话输入框上方）+ 胶囊 composer + 免责声明 */
   .wb-dock { flex-shrink: 0; padding: 6px 12px 4px; }
@@ -1741,7 +1755,10 @@
     transition: transform .12s cubic-bezier(.2,.8,.3,1), background var(--ol-dur-fast);
   }
   .wb-send:active { transform: scale(.92); }
-  .wb-send:disabled { background: var(--ol-text-muted); cursor: default; transform: none; }
+  /* 生成中：同一个键变成「停止」（2026-11-11）。不再是灰掉的死键 —— 以前用户看得见
+     卡住却没法中断，只能等看门狗。停止态用实心方块的视觉，一眼区分「响应」与「发送」。 */
+  .wb-send.stop { background: var(--ol-text-secondary); color: var(--ol-bg); }
+  .wb-send.stop:hover { background: var(--ol-text); }
   .wb-disclaimer { text-align: center; font-size: 10px; color: var(--ol-text-muted); padding: 7px 0 2px; }
 
   /* 面板内浮层菜单（+ / 模型）：fixed 挂 body，z 走 --z-float */
@@ -7788,6 +7805,11 @@
       // 约束不再成立（2026-11-09 实测）。
       cdpClick: (wcId, x, y) => {
         try { return window.shellBridge.cdpClick(wcId, x, y) } catch (_e) { return Promise.resolve({ ok: false }) }
+      },
+      // 关掉某 webContents 的后台节流（2026-11-11）：屏外常驻的引擎室不关节流，渲染管线
+      // 就会停摆 —— 消息发得出去、正文永不落地。运行期生效，不重建 webview、不抢焦点。
+      unthrottle: (wcId) => {
+        try { return window.shellBridge.unthrottle(wcId) } catch (_e) { return Promise.resolve({ ok: false }) }
       },
       sendToWebview: (wv, channel, ...args) => { try { wv.send(channel, ...args) } catch (_e) {} },
       captureActive: (opts) => {

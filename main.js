@@ -162,6 +162,35 @@ ipcMain.handle('wc-cdp-click', async (_e, wcId, x, y) => {
   }
 })
 
+// 关掉某个 webContents 的后台节流（2026-11-11）。
+// 为什么需要这条：Chromium 对**不在任何可见窗口区域里的 webview**做后台节流 ——
+// 整窗被别的应用盖住时更严重：DOM 改得动、CDP 点击也送得到（execCommand 与 Input 域都
+// 不经过合成器），但**渲染管线停摆**：requestAnimationFrame 永不回调、样式/布局不落地。
+// AI 工作台的引擎室是永久屏外的，于是出现那种最迷惑的故障 —— 消息发出去、停止按钮也出现、
+// 正文却永远不落地。等它「变可见」是治不了的（屏外就是它的常态，见 2026-11-11 实测：
+// guest 的 document.visibilityState 依旧报 visible，拿它当判据从一开始就不成立）。
+// 正解是让这个 webContents 不被节流：setBackgroundThrottling(false) 是运行期生效的，
+// 不需要重建 webview、不需要动窗口焦点、不需要用户点一下窗口。
+ipcMain.handle('wc-unthrottle', (_e, wcId) => {
+  const wc = webContents.fromId(Number(wcId))
+  if (!wc || wc.isDestroyed()) throw new Error('webview 不存在')
+  // 1) Electron 自带开关：关掉渲染与定时器节流（Electron 文档：只要窗口内有一个
+  //    webContents 关掉它，整个窗口的帧就继续绘制并交换）
+  try { wc.setBackgroundThrottling(false) } catch (_e2) { /* 类型不符时忽略 */ }
+  // 2) Chromium 侧再压一层：即使窗口被判 hidden，也让该目标保持可渲染的活跃生命周期。
+  //    实测第 1 条单用就能让 rAF 从零回调恢复（2026-11-11：wcId 5 只被 setBackgroundThrottling
+  //    动过就 raf-fired，同层 wcId 6 没动仍是 raf-STALLED）；第 2 条是给页面被判定为
+  //    frozen 的情况兜底，两条都不贵、都可重复调用（幂等），所以叠着放。
+  return (async () => {
+    let lifecycle = null
+    try { await cdpSend(wc, 'Page.setWebLifecycleState', { state: 'active' }); lifecycle = 'active' } catch (_e2) { lifecycle = 'failed' }
+    // 读回 Electron 的真实状态做回执：插件据此确认「渲染不会再被节流」，而不是盲信调用成功
+    let throttling = null
+    try { throttling = wc.backgroundThrottling } catch (_e2) { throttling = null }
+    return { ok: true, backgroundThrottling: throttling, lifecycle }
+  })()
+})
+
 // 网页右键菜单的「动作执行」（2026-10-27）
 // 分工铁律：壳层只负责画菜单（DOM、可配置、可主题化），**一切副作用留在主进程**。
 // 编辑类动作必须走 guest 自己的 cut/copy/paste —— 壳层的 navigator.clipboard 拿到的是

@@ -280,9 +280,32 @@
     if (k === 'api') return 'gw'
     return w.id === 'gemini' ? 'gemini-web' : ('web:' + w.id)
   }
-  // 模型下拉的取值：只取「可见」的条目（设置页把某项关掉 = 它不出现在下拉里，但配置还在）
+  // 模型下拉的取值：只取「可见」且「真的能用」的条目（2026-11-11 起加了就绪判定）——
+  // 设置里先把模型加进来、密钥还没填的情况很常见，把一条点开只会报错的模型摆在菜单里
+  // 等于骗人。**配置还在，只是不在这儿露面**：填好配置它会自己回到菜单。
+  //   网页端：必须有 url（没有 url 的网页模型根本没法建引擎室）
+  //   dsh   ：必须检测到可执行文件（dshFound）
+  //   网关  ：必须填了 apiBase 且存了密钥（hasKey 只回布尔，密钥永不外泄）
+  // 只读窗口缓存的配置：读不到就先按「都可用」放行，拿到配置后重画一次（fail-open，
+  // 免得一次 IPC 抖动就让菜单空掉）。
+  let devCfg = null
+  async function refreshCfg() {
+    try {
+      const c = await window.shellBridge.getConfig()
+      if (c && typeof c === 'object') devCfg = c
+    } catch (_e) {}
+    return devCfg
+  }
+  function engineReady(w) {
+    const kind = w.kind || 'web'
+    if (kind === 'web') return !!String(w.url || '').trim()
+    if (!devCfg) return true
+    if (kind === 'dsh') return !!devCfg.dshFound
+    if (kind === 'api') return !!String(devCfg.apiBase || '').trim() && !!devCfg.hasKey
+    return true
+  }
   function engineList() {
-    return readList().filter(w => w.visible !== false).map(w => {
+    return readList().filter(w => w.visible !== false && engineReady(w)).map(w => {
       const kind = w.kind || 'web'
       return {
         id: engineIdOf(w),
@@ -392,7 +415,6 @@
   // 页面引用行的链接图标（线性、跟 SPARK 同一套描边风格；不用 emoji 免得彩色方块）
   const WB_LINK_ICO = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1-1"/></svg>'
   const ICO = {
-    star: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l2.6 5.3 5.9.9-4.2 4.1 1 5.8-5.3-2.8-5.3 2.8 1-5.8L3.5 9.7l5.9-.9z"/></svg>',
     link: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 15l6-6"/><path d="M11 6l1-1a4 4 0 0 1 6 6l-1 1"/><path d="M13 18l-1 1a4 4 0 0 1-6-6l1-1"/></svg>',
     copy: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>',
     refresh: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>',
@@ -415,11 +437,79 @@
     native.root.classList.toggle('has-msgs', hide)
   }
 
+  // ---- 发送键 / 停止键：同一个圆按钮（2026-11-11 yanhao 要求）----
+  // 以前生成期间它是 `disabled` 的灰键——用户看得见「卡住了」却没有任何办法中断，
+  // 只能等看门狗 260 秒。现在它按状态互换：空闲 = ↑ 发送，生成中 = ■ 停止。
+  const ICON_SEND = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>'
+  const ICON_STOP = '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.6"/></svg>'
+  function renderSendBtn() {
+    if (!native) return
+    const busy = !!busyEngine
+    native.send.classList.toggle('stop', busy)
+    native.send.title = busy ? '停止生成' : '发送'
+    native.send.setAttribute('aria-label', busy ? '停止生成' : '发送')
+    native.send.innerHTML = busy ? ICON_STOP : ICON_SEND
+  }
+
   function setBusy(eng, on) {
     busyEngine = on ? eng : (busyEngine === eng ? null : busyEngine)
     if (!native) return
     native.model.classList.toggle('busy', !!busyEngine)
-    native.send.disabled = !!busyEngine
+    renderSendBtn()
+  }
+
+  // 停止生成（2026-11-11）：一条请求 = 一个 token，`stopped` 是所有中断点的唯一信号。
+  // dsh / 网关的主进程请求本身没法真的 abort（IPC 是一次性 promise，fetch 也没有取消
+  // 通道），但**结果回来时没人接收就等于停了**；网页引擎靠 sendWeb 轮询里的
+  // `activeReq.stopped` 退出。UI 侧由 domFrozen 兜底：停止之后任何迟到的写入都不生效。
+  let activeReq = null
+  let activeAi = null
+  let domFrozen = false
+
+  const stopReason = () => Object.assign(new Error('已停止生成'), { wbStopped: true })
+
+  function makeToken() {
+    const t = { stopped: false, _iv: null }
+    t.wait = new Promise((_res, rej) => {
+      t._rej = rej
+      t._iv = setInterval(() => {
+        if (!t.stopped) return
+        clearInterval(t._iv); t._iv = null
+        rej(stopReason())
+      }, 120)
+    })
+    t.wait.catch(() => {})   // 没人 race 时别变成未处理的拒绝
+    return t
+  }
+  function releaseToken(t) { if (t && t._iv) { clearInterval(t._iv); t._iv = null } }
+
+  function markStopped(aiRow) {
+    if (!aiRow) return
+    aiRow.row.classList.remove('thinking')
+    // 还在「正在思考」阶段就被停 → 把那块占位换掉，否则会留着三个一直呼吸的点
+    const think = aiRow.body.querySelector('.wb-think')
+    if (think) think.remove()
+    const caret = aiRow.body.querySelector('.wb-caret')
+    if (caret) caret.remove()
+    if (aiRow.body.querySelector('.wb-stopped')) return
+    const s = document.createElement('span')
+    s.className = 'wb-stopped'
+    s.textContent = '已停止'
+    aiRow.body.appendChild(s)
+    scrollBottom()
+  }
+
+  function stopGeneration() {
+    const eng = busyEngine
+    if (!eng) return
+    const req = activeReq
+    if (req) req.stopped = true
+    clearTimeout(busyTimer); busyTimer = null
+    markStopped(activeAi)
+    domFrozen = true          // 之后 sendWeb / dsh / 网关迟到的写入一律丢弃
+    activeReq = null
+    if (liveAct && liveAct.state === 'running') liveAct.fail('已停止')
+    setBusy(eng, false)
   }
 
   // 消息：user = 右对齐浅灰气泡；ai = 无气泡铺满 + spark 图标（Gemini 的读法）
@@ -469,6 +559,8 @@
     return { row, body }
   }
   function setAiText(aiRow, text, streaming) {
+    if (domFrozen) return
+    aiRow.row.classList.remove('thinking')
     aiRow.body.innerHTML = ''
     aiRow.body.appendChild(mdRender(text))
     if (streaming) {
@@ -478,7 +570,31 @@
     }
     scrollBottom()
   }
+  // 「正在思考」占位（2026-11-11 yanhao：用户感知不到模型在跑）。
+  // 发出去到第一段正文落地之间，两个引擎的间隔完全不同：网关 0.3 秒就吐第一个分片，
+  // 网页引擎要等站点自己把答案写完（几秒到几十秒），dsh 是整段一次性返回。这段空白
+  // 以前就是一个空白的 ai 行——看起来像坏了。所以落一个呼吸点 + 一句「正在思考」，
+  // 第一段正文一到（setAiText）就自动被清掉。
+  function setThinking(aiRow) {
+    if (!aiRow || domFrozen) return
+    aiRow.row.classList.add('thinking')
+    aiRow.body.innerHTML = ''
+    const box = document.createElement('span')
+    box.className = 'wb-think'
+    const dots = document.createElement('span')
+    dots.className = 'wb-think-dots'
+    dots.innerHTML = '<i></i><i></i><i></i>'
+    const lbl = document.createElement('span')
+    lbl.className = 'wb-think-lbl'
+    lbl.textContent = '正在思考'
+    box.append(dots, lbl)
+    aiRow.body.appendChild(box)
+    scrollBottom()
+  }
+
   function aiErr(aiRow, msg) {
+    if (domFrozen) return
+    aiRow.row.classList.remove('thinking')
     setAiText(aiRow, '')
     const e = document.createElement('span')
     e.className = 'wb-err'
@@ -554,29 +670,14 @@
     const cur = list.find(e => e.id === curEngine) || null
     const items = [{ head: '选择模型' }]
     for (const e of list) {
-      // 默认模型在菜单里就标出来：以前只有设置页有那个单选，面板里完全看不出
-      // 「我下次打开会落在哪个模型上」，切来切去也不知道自己改的是什么（2026-11-10）。
+      // 这里只做一件事：选这一次用哪个。**「默认模型」不在这里**——那是「下次打开落在哪」，
+      // 设置 · AI 工作台里已有完整的单选 + 徽标，面板再摆一套等于同一个开关说两遍
+      // （2026-11-11 yanhao 明确要求删掉）。
       items.push({
-        label: e.name + (e.isDefault ? '　默认' : ''),
+        label: e.name,
         icon: engDot(e),
         check: e.id === curEngine,
         run: () => setEngine(e.id),
-      })
-    }
-    // 「设为默认」放在当前模型那一行之外单独一条：它动的是**下次打开落在哪**，
-    // 不是「这一次用哪个」，两件事分开才不会让切换模型顺手改掉默认（2026-11-10）。
-    if (cur) {
-      items.push({ sep: true })
-      items.push({
-        label: cur.isDefault ? ('「' + cur.name + '」已经是默认') : ('把「' + cur.name + '」设为默认'),
-        icon: ICO.star,
-        check: !!cur.isDefault,
-        run: () => {
-          if (cur.isDefault) return
-          setDefault(cur.itemId)
-          ctx.notify('默认模型 · ' + cur.name)
-          openModelMenu()   // 重开菜单：勾选状态即时刷新
-        },
       })
     }
     openMenu(items, native.model)
@@ -823,23 +924,37 @@
     return { fill: jsGenericFill, send: JS_GENERIC_SEND_BTN, scrape: JS_GENERIC_SCRAPE }
   }
 
-  // 等引擎室页面**真的可见**（2026-11-10）。
-  // 为什么必须单独等：窗口不在前台时 Chromium 会把屏外 webview 的 document 判成 hidden，
-  // 此时输入框还能写（execCommand 不依赖前台）、CDP 点击也能送达，但**页面停止渲染**——
-  // 于是出现最迷惑的一种故障：消息发出去了、「停止回答」按钮也出现了，可正文永远不落地，
-  // 轮询白跑满 210 秒才报「未抓到回复」。实测（2026-11-10）只要窗口被系统判为后台，
-  // 引擎室必是 hidden；调 focusWindow() 让它回到前台后 1.5 秒内就变 visible、正文随即出现。
-  // 所以这里先等它可见再动手；等到超时就明确报错，不要让用户对着空白等三分钟。
-  async function waitGuestVisible(s, ms) {
-    if (!s || !s.wv) return true
-    const probe = 'document.visibilityState'
-    for (let i = 0; i < Math.ceil((ms || 5000) / 200); i++) {
-      const st = await s.wv.executeJavaScript(probe, false).catch(() => null)
-      if (st === 'visible') return true
-      if (i === 0) { try { window.shellBridge.focusWindow() } catch (_e) {} }
-      await new Promise(r => setTimeout(r, 200))
-    }
-    return false
+  // 引擎室「不被后台节流」（2026-11-11 重做；推翻 2026-11-10 的 waitGuestVisible）。
+  //
+  // 失效的那版在做什么：发送前轮询 guest 的 document.visibilityState，等它变 visible，
+  // 超时 6 秒就抛「网页引擎没有回到前台 · 点一下 OpenLoom 窗口再试」。两个问题：
+  //  ① **判据本身是错的**。2026-11-11 逐项实测：窗口被遮挡时屏外 guest 自报的
+  //     visibilityState 依旧是 visible（五个 slot 全 visible），所以那个循环永远第一时间
+  //     返回 true，其实什么也没等到；而真正停摆的信号（rAF 不回调）它根本看不见。
+  //  ② **它在治症状**。屏外是引擎室的常态，不是异常；「等它回到前台」等于把常驻布局
+  //     交给用户的一次点击去修 —— 用户否决的正是这一点。
+  //
+  // 真正的机理：Chromium 对不在可见窗口区域里的 webContents 做后台节流（background
+  // throttling）—— 计时器降频、**渲染管线停摆**（rAF 永不回调、样式与布局不落地）。
+  // 于是出现最迷惑的故障：execCommand 填字成功、CDP 点击送达、「停止回答」按钮也冒出来，
+  // 但 .markdown 永远不落地，轮询白跑满 210 秒才报「未抓到回复」。
+  //
+  // 现在从源头消除前提：引擎室一挂上 DOM 就把它从节流里摘出来（主进程 wc-unthrottle →
+  // setBackgroundThrottling(false) + Page.setWebLifecycleState('active')）。
+  // 关键证据（2026-11-11 实测）：**这个开关是运行期生效的** —— 对已经存在的屏外 webview
+  // 调完之后 rAF 立刻从 raf-STALLED 变成 raf-fired，不需要重建 webview、不需要动窗口焦点。
+  // 所以既没有等待、也没有提示、更没有「点一下窗口」：用户根本不需要知道有这回事。
+  async function unthrottleSlot(s) {
+    if (!s || !s.wv) return false
+    if (s.unthrottled) return true
+    if (!ctx || !ctx.unthrottle) return false      // 老宿主没有这条通道：退回原样，不抛
+    let wcId = null
+    try { wcId = s.wv.getWebContentsId() } catch (_e) { return false }   // 还没 attach
+    if (wcId == null) return false
+    const r = await ctx.unthrottle(wcId).catch(() => null)
+    if (!r || !r.ok) return false
+    s.unthrottled = true
+    return true
   }
 
   // 网页模型首次使用时 webview 可能还在加载：等 dom-ready（超时也继续，交给后面报错）
@@ -858,6 +973,15 @@
     })
   }
 
+  // 这一轮是否已经被放弃（2026-11-11）：用户点了停止，或看门狗到点放手。
+  // 两个信号都要读 —— stopGeneration 会先置 req.stopped 再把 activeReq 清成 null，
+  // 只看 activeReq 会在清空之后漏判；domFrozen 是那一刻留下的持久痕迹，不会回落。
+  // 只读、不声明同名变量：取消权归宿主（sendMessage / stopGeneration），插件只让路。
+  function sendAborted() {
+    if (domFrozen) return true
+    try { return !!(typeof activeReq !== 'undefined' && activeReq && activeReq.stopped) } catch (_e) { return false }
+  }
+
   // 网页模型发送：备好引擎室 webview → 填问题 → 真实点击发送 → 轮询抓回复
   // 引擎室**永远停在屏外**（ensureSlot 造的 -9999px + visibility:visible + opacity:0）。
   // 以前为了让 sendInputEvent 点得进去，这里必须把 webview 临时摆到面板位置上、盖一层
@@ -873,10 +997,10 @@
     const js = webScripts(eng.adapter)
     try { window.shellBridge.focusWindow() } catch (_e) {}
     await waitSlotLoaded(s, 12000)
-    // 必须在「页面真的在渲染」的前提下才发送：hidden 的 guest 会把回复憋在渲染管线里
-    if (!await waitGuestVisible(s, 6000)) {
-      throw new Error('网页引擎没有回到前台，发出去了也收不到回复 · 点一下 OpenLoom 窗口再试')
-    }
+    // 发送前把「渲染会不会被节流」一次性解决掉（幂等：已解决就什么都不做）。
+    // 这里**不是等待、不是探测、不是超时** —— 开关关掉之后渲染管线就一定在跑，
+    // 所以既没有要等的状态，也没有要报的错（2026-11-11 重做）。
+    await unthrottleSlot(s)
     // 共享标签 / 划词引用 → 摘要文本直接并进问题（不再上传整页源码：附件编排慢且脆，
     // 一个 1.5MB HTML 对 8K 上下文的模型也是纯浪费）。摘要 ~6K 字/页，稳。
     // 无绑定也可能有划词引用 → 这里不再用 bindings.length 做前置判断
@@ -910,6 +1034,7 @@
     let started = false
     for (let i = 0; i < 30; i++) {
       await new Promise(r => setTimeout(r, 200))
+      if (sendAborted()) return stopReason()   // 用户点了停止：立刻让路，别把它拖到满
       const sc = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
       if (sc && sc.busy) { started = true; break }
     }
@@ -920,6 +1045,7 @@
     let last = '', stable = 0
     for (let i = 0; i < 600; i++) {
       await new Promise(r => setTimeout(r, 350))
+      if (sendAborted()) return stopReason()   // 同上：停止是一条快速退出的路，不是等满 210 秒
       const sc = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
       if (!sc) continue
       const t = (sc.text || '').trim()
@@ -945,8 +1071,14 @@
     addMsg('user', text, attaches, quote)
     chatPush(curEngine, { role: 'user', text, attaches, quote, ts: Date.now() })
     const aiRow = addMsg('ai', '')
+    // 一轮请求 = 一个 token：停止键、看门狗、三个引擎的迟到写入都认它
+    const req = makeToken()
+    activeReq = req
+    activeAi = aiRow
+    domFrozen = false
     setBusy(curEngine, true)
     liveName = eng.name || 'AI'
+    setThinking(aiRow)
     liveAct = ctx.activity({ id: 'wb:' + curEngine, title: 'AI 正在回答', detail: liveName })
     // 看门狗（2026-11-10）：**发送键被锁死是这张面板最难自救的故障** —— 只要有一次
     // await 永远不返回（guest 被判 hidden 时的旧实现就是这样），busyEngine 会一直挂着，
@@ -956,23 +1088,37 @@
     clearTimeout(busyTimer)
     busyTimer = setTimeout(() => {
       if (!busyEngine) return
+      req.stopped = true          // 迟到的写入一并作废，否则会在错误下面再糊一段正文
       setBusy(busyEngine, false)
       try { aiErr(aiRow, '等了 ' + Math.round(budget / 1000) + ' 秒还没收到回复，已放手 · 可以再发一次') } catch (_e) {}
+      // 顺序：先落错误文案，再冻结 DOM —— aiErr 自己也读 domFrozen，倒过来就把话吞了
+      domFrozen = true
       if (liveAct && liveAct.state === 'running') liveAct.fail('超时')
     }, budget)
     try {
-      if (eng.kind === 'dsh') await sendDsh(text, aiRow)
-      else if (eng.kind === 'api') await sendGw(text, aiRow)
-      else await sendWeb(eng, text, aiRow)
+      // 三个引擎都和「停止」赛跑：谁先结束算谁。停止时 token 的 await 抛 wbStopped，
+      // 下面的 catch 认得这个标记 → 不再往下写 DOM（已经写过「已停止」了）。
+      const job = (eng.kind === 'dsh') ? sendDsh(text, aiRow)
+        : (eng.kind === 'api') ? sendGw(text, aiRow)
+          : sendWeb(eng, text, aiRow)
+      await Promise.race([job, req.wait])
     } catch (e) {
-      aiErr(aiRow, e.message || String(e))
-      // 网页模型这种同步抛错的路径：岛也得跟着收（否则会一直转圈）
-      if (liveAct && liveAct.state === 'running') liveAct.fail(e.message || String(e))
+      // 用户主动停止：不是错误，也不覆盖已落的「已停止」（markStopped 已经写过了）
+      if (e && e.wbStopped) {
+        if (liveAct && liveAct.state === 'running') liveAct.fail('已停止')
+      } else {
+        aiErr(aiRow, e.message || String(e))
+        // 网页模型这种同步抛错的路径：岛也得跟着收（否则会一直转圈）
+        if (liveAct && liveAct.state === 'running') liveAct.fail(e.message || String(e))
+      }
     }
     // 引用是一发一清的：send* 内部才读 picked（拼 prompt），所以清在这里而不是发之前
     finally { picked = null; renderPick() }
     clearTimeout(busyTimer)
     busyTimer = null
+    releaseToken(req)
+    if (activeReq === req) activeReq = null
+    if (activeAi === aiRow) activeAi = null
     setBusy(curEngine, false)
   }
 
@@ -1033,7 +1179,7 @@
     const send = document.createElement('button')
     send.className = 'wb-send'
     send.title = '发送'
-    send.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>'
+    send.innerHTML = ICON_SEND
     tools.append(model, send)
     composer.append(input, tools)
     const disclaimer = document.createElement('div')
@@ -1066,7 +1212,7 @@
         refreshHero()
       }
     }
-    send.onclick = sendMessage
+    send.onclick = () => { if (busyEngine) stopGeneration(); else sendMessage() }
     ctxPill.onclick = () => { if (wbMenu && wbMenu.classList.contains('open')) closeMenu(); else openBindMenu() }
     model.onclick = () => { if (wbMenu && wbMenu.classList.contains('open')) closeMenu(); else openModelMenu() }
 
@@ -1074,6 +1220,7 @@
     renderPick()
     renderModel()
     renderHistory()
+    renderSendBtn()
   }
 
   // ===== 持久 webview 层（创建一次，永不 reparent / destroy）=====
@@ -1113,12 +1260,34 @@
       if (e.errorCode === -3) return   // ERR_ABORTED：被后一次导航接管，不是真失败
       console.warn('[workbench] 引擎室加载失败', cfg.url, e.errorCode, e.errorDescription)
     })
+    // 每次导航都可能换掉 renderer，而**节流状态是 per-renderer 的、不跨导航继承**
+    // （2026-11-11 lead 实测：对同一 slot loadURL 之后 rAF 又变成 0 次回调）。
+    // 所以这里必须成对：did-start-loading 复位标记 → dom-ready 重新摘一次。
+    // 在 did-start-loading 复位而不是只认 syncSlotsTo，是为了把「用户自己在 guest 里
+    // 刷新/跳转」「站点 302」也一起覆盖 —— 它们同样不经过 syncSlotsTo。
+    wv.addEventListener('did-start-loading', () => {
+      if (!s) return
+      s.ready = false
+      s.unthrottled = false
+    })
     // dom-ready 之前 executeJavaScript 会直接抛——必须自己记账，别拿 wv.isLoading() 当判据
-    wv.addEventListener('dom-ready', () => { if (s) s.ready = true })
+    // 同时在这一刻再摘一次节流（2026-11-11）：appendChild 那一瞬间 guest 可能还没建好、
+    // getWebContentsId() 会抛，所以创建时那次只是尽力而为；dom-ready 时一定拿得到，
+    // 于是「发送」之前渲染管线就已经是通的，不必等发送时才兜底。
+    wv.addEventListener('dom-ready', () => {
+      if (!s) return
+      s.ready = true
+      unthrottleSlot(s).catch(() => {})
+    })
     wrap.appendChild(wv)
     ensureLayer().appendChild(wrap)
-    s = { wrap, wv, url: cfg.url, ready: false }
+    s = { wrap, wv, url: cfg.url, ready: false, unthrottled: false }
     slots.set(cfg.id, s)
+    // 挂上 DOM 就立刻解除后台节流（2026-11-11）：屏外常驻的 webview 会被 Chromium 节流，
+    // 渲染管线停摆 → 消息发得出去、正文永不落地。这里是**最早能拿到 webContents 的时刻**，
+    // 赶在任何一次发送之前；attach 之前 getWebContentsId() 会抛，所以放在 appendChild 之后。
+    // 失败无所谓（dom-ready / sendWeb 前还会再试一次，幂等），不让创建流程因此报错。
+    unthrottleSlot(s).catch(() => {})
     return s
   }
 
@@ -1133,6 +1302,7 @@
       } else if (cfg.url && s.url !== cfg.url) {
         s.url = cfg.url
         s.ready = false
+        s.unthrottled = false   // 换址 = 换 renderer，节流标记必须作废（did-start-loading 也会复位，这里是双保险）
         try { const p = s.wv.loadURL(cfg.url); if (p && typeof p.catch === 'function') p.catch(() => {}) } catch (_e) {}
       }
     }
@@ -1149,6 +1319,14 @@
     buildNative(ui.host)
     // 上次选的模型可能已在设置里被删除 → setEngine 自带回落（第一个）
     setEngine(ctx.storage.get('engine', null))
+    // 「模型能不能用」要看配置（dsh 有没有装、网关填没填端点与密钥）→ 拉到配置后重画一次。
+    // 拿不到配置时 engineList 是 fail-open 的，菜单不会因为一次 IPC 抖动变空。
+    refreshCfg().then(() => {
+      if (!native) return
+      // 配置到位后当前模型可能「不合格」（比如默认是网关但没填密钥）→ 走一遍回落
+      if (!engineById(curEngine)) setEngine(null)
+      else { renderModel(); renderHistory() }
+    })
   }
 
   OpenLoom.register({
@@ -1167,8 +1345,12 @@
       h.on('workbench-list-changed', () => {
         syncSlotsTo(readList())
         if (!native) return
-        if (!engineById(curEngine)) setEngine(null)
-        else renderModel()
+        // 清单变了 → 配置也可能刚变（比如刚填上网关端点）→ 刷一遍再判谁合格
+        refreshCfg().then(() => {
+          if (!native) return
+          if (!engineById(curEngine)) setEngine(null)
+          else { renderModel(); renderHistory() }
+        })
       })
       // 网关流式分发（一次性挂接；sendGw 往 native._gw*Handlers 里挂每次请求的处理器）
       // 两个 onGw* 现在返回取消函数 → 交给资源托管，停用后不再收分片

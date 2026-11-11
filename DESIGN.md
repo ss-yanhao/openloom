@@ -875,22 +875,111 @@ OpenLoom 走 `tools/chrome-import.js`（零依赖只读搬运，见下节）。
 
 **验收**：连续两轮发送都拿到正文（`QA`、`DONE`），遮罩零出现，引擎室全程 `left:-9999px`。
 
+### 引擎室不节流：从「等它可见」改成「根本不停」（2026-11-11，yanhao 要求重做）
+
+用户对上一版的评语是「这段修法一点也不优雅」。指的就是下一节 ① 那条：发送前
+`await waitGuestVisible(s, 6000)`，等不到就抛「点一下 OpenLoom 窗口再试」。**判断是对的**，
+那一版有两个独立的错：
+
+**① 判据本身是假的。** 它轮询 guest 自己的 `document.visibilityState`。2026-11-11 逐项实测：
+窗口被别的应用盖住时，屏外 guest 自报的 `visibilityState` 全是 `visible`（五个 slot 无一例外），
+那个循环永远第一时间返回 true —— **其实什么也没等到**。真正停摆的征象（`requestAnimationFrame`
+一次都不回调）它根本看不见。
+
+| 同一时刻（壳层 `hidden`/`foc:false`） | `document.visibilityState` | `requestAnimationFrame` |
+|---|---|---|
+| 屏外引擎室 webview（未修复） | `visible` | **零回调（raf-STALLED）** |
+| 同一 wrap、同一 layer 的对照 webview | `visible` | **零回调（raf-STALLED）** |
+
+→ 「页面说自己是 visible」与「页面在渲染」是两件不相干的事。拿前者当判据，修的是一个
+不存在的状态；真要修的状态它一点没碰。
+
+**② 它在治症状，而且把代价转给了用户。** 屏外是引擎室的常态，不是异常。上一版的做法是
+「等异常消失」：等 6 秒、等不到就要求用户点一下窗口。用户否决的正是这一点 —— 一个常驻布局
+的可用性，不该挂在用户的一次点击上。
+
+**真正的机理：后台节流（background throttling）。** Chromium 对「不在可见窗口区域里」的
+webContents 降频：计时器降频、**渲染管线停摆**（rAF 不回调、样式与布局不落地）。于是有了那个
+最迷惑的故障——`execCommand` 填字成功、CDP 点击送达、「停止回答」按钮也冒出来了，
+唯独 `.markdown` 永远不落地，轮询白跑满 210 秒（600 × 350ms）才报「未抓到回复」。
+用户看到的就是「发出去了，没回复」。
+
+**方案：从源头把前提消除，而不是等前提变化。** 新增 IPC `wc-unthrottle`
+（`main.js` → `preload.js` → 宿主桥 `index.html` → `plugins/registry.js` 的 `makeCtx` 白名单
+→ `plugins/workbench.js` 的 `unthrottleSlot()`），主进程侧就两句：
+`wc.setBackgroundThrottling(false)` + `Page.setWebLifecycleState({state:'active'})`。
+
+**关键证据：这个开关是运行期生效的**（本轮实测，也是整个方案的立足点）——
+对**已经存在**的屏外 webview 调完之后，rAF 立刻从 `raf-STALLED` 变成 `raf-fired`：
+
+```json
+同一壳层状态（vis:hidden, foc:true）
+  被 captureWC 顺手调过 setBackgroundThrottling(false) 的 wcId 5  → raf-fired
+  没调过的 wcId 6                                                  → raf-STALLED
+调 shellBridge.unthrottle(16) → {ok:true, backgroundThrottling:false, lifecycle:'active'}
+  3 秒后 {"n":369}，7 秒后 {"n":1497}（rAF 计数）
+```
+
+**别做成「一次修好、之后偶发假死」。** 节流状态是 **per-renderer** 的，**不跨导航继承**：
+`loadURL`、用户在 guest 里自己刷新/跳转、站点 302，都会换掉 renderer 让节流回到默认。
+所以标记必须成对复位，且要覆盖不经过 `syncSlotsTo()` 的路径：
+
+- `ensureSlot()`：`did-start-loading` → `s.ready = false; s.unthrottled = false`
+- `ensureSlot()`：`dom-ready` → `s.ready = true; unthrottleSlot(s)`（保证「发送」之前渲染管线已通，
+  不必等发送那一步兜底）
+- `syncSlotsTo()` 换址分支：`s.unthrottled = false`（双保险）
+- `sendWeb()`：`await waitSlotLoaded(...)` 之后 `await unthrottleSlot(s)`（幂等，已解决就什么都不做）
+
+**为什么这版算优雅（逐条对照上一版）：**
+
+| | 2026-11-10 `waitGuestVisible` | 2026-11-11 `wc-unthrottle` |
+|---|---|---|
+| 有等待吗 | 最多等 6 秒 | 无（一次 IPC，幂等） |
+| 探测什么 | guest 的 `visibilityState`（**假判据**） | 什么都不探测，直接关掉开关 |
+| 失败怎么表现 | 抛「点一下 OpenLoom 窗口再试」 | 没有这条失败路径 |
+| 需要用户做什么 | **点一下窗口** | 什么都不用做 |
+| 对真实故障有效吗 | 判据永远为真，等于没跑 | 实测 `raf-STALLED` → `raf-fired` |
+| 要不要重建 webview | 否 | 否（运行期生效，用户 Gemini 标签不丢） |
+| 抢焦点吗 | 会（`focusWindow()`） | 不会 |
+
+**验收**（本地假页 `/tmp/wbfake/index.html`，复刻真实契约；全程不碰真实厂商站点）：
+
+- A/B 对照，同一 `#wb-layer`、同一屏外 wrap，壳层 `foc:false` 的真实故障态下同时测：
+  ```json
+  {"shellBefore":{"vis":"visible","foc":false},
+   "engine":{"id":5,"raf":"raf-fired"}, "control":{"id":6,"raf":"raf-STALLED"}}
+  ```
+- 端到端（走真实 `sendAs('web:fake', …)` → `sendMessage` → `sendWeb`）：发送 7ms，
+  `0.3s` 采样 `{rc:1,md:0,busy:true}`（点击已送达、正在生成），**`2.8s` 时 `{rc:1,md:1,busy:false}`**，
+  正文落进对话记录。
+- 决定性一轮（等窗口自然失焦，全过程 `foc:false`）：`got.at = 2.4s` 拿到 `.markdown`，
+  `shellAtEnd = {vis:"visible", hid:false, foc:false}`，**全程没有人点过窗口**。
+- 补漏点：`loadURL` 之后、guest 自刷新之后，rAF 均仍 `raf-fired`。
+- 代价：同一个空闲屏外 guest，节流中 / 已解除节流两组的整进程 CPU 无可测差异
+  （36.0 / 31.8 / 34.9 % vs 29.9 / 34.1 / 33.4 %，ps 累计时间的差值是同一个噪声带；
+  占用大头始终是主标签页那个 renderer，与引擎室无关）。所以这个开关不是「拿电换正确」。
+
+**关于 `sendWeb` 开头那句 `focusWindow()`（保留，决定见下）**：本轮证据显示它不是「渲染」这条
+路的必要条件（整轮收尾 `foc:false` 照样拿到正文），但它仍是「CDP Input 域能否送达」的前提
+（2026-11-09 实测：窗口失焦时连 Input 事件都整批丢弃）。用户此刻正在面板里敲回车，窗口本来就在
+前台，这次调用是空操作；删掉它的收益无法在不碰真实站点的前提下验证不回归，**所以留着**。
+要动它是另一件事：先证明「只靠 `wc-unthrottle` 就能在窗口失焦时把点击送进屏外 guest」。
+
 ### 三条管路各自的断点（2026-11-10，yanhao 报「管路不通」）
 
 用户一句话说了三个故障：「Gemini 长时间无响应，dsh 直接报错（插件中要可以设置默认用哪个模型）」。
 拆开看是三条**互不相干**的通路各坏了一处，不是同一个 bug。
 
-**① 网页引擎：页面被判 hidden 就永远没有正文。** 上一节保证了「点击送得进屏外 guest」，
-但没保证「客页在渲染」。窗口不在前台时 Chromium 把屏外 webview 的 `document.visibilityState`
-判成 `hidden`，此时 `execCommand` 仍能写入、CDP 点击仍能送达、**「停止回答」按钮也会出现**——
-唯独渲染管线停摆，`.markdown` 永远不落地。于是轮询白跑满 210 秒才报「未抓到回复」，
-而用户看到的是「发出去了、没回复」。修法是 `sendWeb` 在发送前 `await waitGuestVisible(s, 6000)`
-（200ms 轮询 guest 自己的 `document.visibilityState`，第一次读不到就 `focusWindow()`），
-等到超时就明说「网页引擎没有回到前台 · 点一下 OpenLoom 窗口再试」，不再让人对着空白等三分钟。
+**① 网页引擎：渲染被节流就永远没有正文。** 上一节保证了「点击送得进屏外 guest」，
+但没保证「客页在渲染」。屏外 webview 被 Chromium 判进后台节流后，`execCommand` 仍能写入、
+CDP 点击仍能送达、**「停止回答」按钮也会出现**——唯独渲染管线停摆，`.markdown` 永远不落地。
+于是轮询白跑满 210 秒才报「未抓到回复」，而用户看到的是「发出去了、没回复」。
 
-实测证据：`sendWeb` 卡住时 guest 自报 `{vis:"hidden", hidden:true}`、壳层自报 `{vis:"visible", foc:false}`；
-调 `focusWindow()` 后 1.5 秒 guest 变 `{hidden:false, vis:"visible"}`，`busy` 随即转 false、正文出现。
-workbench.js 里那句注释是对的：**CDP 点击要求 wrap 可见，页面渲染要求窗口在前台，这是两条独立的限制。**
+这里有过一版错修（本节原稿）：`waitGuestVisible` 轮询 guest 自己的 `document.visibilityState`，
+等不到就要求用户点一下窗口。**判据是假的**——窗口被遮挡时屏外 guest 自报的 `visibilityState`
+全是 `visible`，那个循环永远第一时间返回 true，其实什么也没等到；真信号是
+`requestAnimationFrame` 零回调。现在的解法是 `wc-unthrottle`（主进程 `setBackgroundThrottling(false)`），
+见上一节「引擎室不节流」——**没有等待、没有探测、没有失败路径、不需要用户做什么**。
 
 **② 看门狗：发送键必须能自己回弹。** `busyEngine` 一旦被某个永不返回的 `await` 挂住，
 输入框再也发不出去，用户只能重载整个壳层——这才是「管路不通」体验上最难受的部分。
@@ -904,11 +993,12 @@ workbench.js 里那句注释是对的：**CDP 点击要求 wrap 可见，页面�
 与模型清单）+ 打开 `credentials` + 把 `agent-default-model` 指到一条真能用的上，落成
 `<userData>/dsh-headless-patch.yml` 后 `--patch` 进去；`spawnEnv(bin)` 顺手把 node 所在目录补进 PATH。
 
-**④ 默认模型：面板里就能改，不用绕去设置页。** 以前只有设置页有 `isDefault` 单选，
-面板的模型菜单完全看不出「下次打开会落在哪个模型上」。现在菜单每项标「默认」，
-末尾一条「把「X」设为默认」（`ICO.star`）。它动的是**下次打开落在哪**，与「这一次用哪个」
-分开，所以不会让切换模型顺手改掉默认。设置页另有「默认模型」下拉，选项来自
-`ipcMain.handle('dsh-models')`（只读本机 profile，不联网），留空即「自动挑一条」。
+**④ 默认模型：只在 设置 · AI 工作台 里改（2026-11-11 收回面板入口）。** 本节初版在面板的
+模型菜单里也放了「默认」标记与「把「X」设为默认」，随后被 yanhao 否掉：「面板的模型菜单不需要
+『默认』设置按钮，openloom 设置里有」。判断成立——同一个开关摆在两处，用户得先分辨两处是不是
+同一件事，而它们确实是同一件事（同一份 `isDefault` 字段）。现在**面板菜单只做一件事：选这一次用
+哪个模型**；「默认」单选与徽标只留在设置页。另外设置页的 dsh 面板加了「默认模型」下拉，
+选项来自 `ipcMain.handle('dsh-models')`（只读本机 profile，不联网），留空即「自动挑一条」。
 
 **验收**（全部离线：不向任何真实厂商站点发请求，用户明确要求，见下）：
 - 网页引擎用 `/tmp/wbfake/index.html` 复刻真实契约——有内容才出现「发送」、「停止回答」按**节点增删**
@@ -923,6 +1013,52 @@ workbench.js 里那句注释是对的：**CDP 点击要求 wrap 可见，页面�
 > 「拒绝回复指令」的对话标题。**网页引擎一律用本地假页面验，dsh 一律走命令行，
 > 只有「你实际问一句」这一步留给用户自己。** 顺带：假页面的 `display:none` 会让 busy 判据
 > 永远为 true —— 假页面必须复刻「节点移除」而不是「隐藏」，否则测的是假页面自己的 bug。
+
+### 面板的四个感官修正（2026-11-11，yanhao 一次提四条）
+
+用户原话四句：模型菜单不需要「默认」、没配置好的模型不要展示、没有停止按钮、对话时看不出
+模型在不在跑。四条都在「面板该说的话」这一层：前面几节修的是「通不通」，这里修的是
+「通的时候用户看不看得懂」。
+
+**① 默认模型只在设置页，面板菜单只做「选这一次」。** 理由见上一节 ④ —— 同一个开关摆两处，
+用户要先分辨两处是不是同一件事。删除的是面板侧的展示与入口；`setDefault()` 本身保留（设置页在用）。
+
+**② 没配置好的模型不进菜单。** 判据来自 `configView()`：网址类要求 `url` 非空，dsh 要求
+`dshFound`，网关要求 `apiBase` 非空且 `hasKey`。**`apiKey` 永不外泄**，只暴露 `hasKey` 布尔。
+关键取舍是 **fail-open**：`getConfig()` 那次 IPC 还没回来时（`devCfg === null`）非网址类一律放行——
+宁可短暂多显示一条，也不要因为一次 IPC 抖动让整个菜单变空。配置到位后 `renderPanel()` 与
+`workbench-list-changed` 都会先 `refreshCfg()` 再判一次，所以「刚填上网关端点 → 网关立刻出现」
+不用重载壳层。
+
+**③ 发送键兼作停止键（不是新增第二个按钮）。** 同一个位置、同一个圆形按钮，忙碌时换成
+`■`、`aria-label` 与 `title` 都改成「停止生成」，空闲时换回 `↑`。用户的拇指不用学第二个落点。
+以前这里是 `send.disabled = !!busyEngine`——把「正在忙」表达成「不可点」，是这条体验最差的地方：
+生成卡住时唯一的出口被自己关掉了。
+
+取消靠一个 token 与三个引擎赛跑：`activeReq = makeToken()`，`await Promise.race([job, req.wait])`，
+`req.wait` 每 120ms 检查 `stopped` 就 reject 一个带 `wbStopped` 标记的 Error。
+`stopGeneration()` 的顺序是 `req.stopped = true` → 清看门狗 → `markStopped()` → `domFrozen = true`；
+**`domFrozen` 是关键**：停止之后所有迟到落地的 `setAiText` / `aiErr` 一律丢弃，否则一个 210 秒
+轮询的最后一个 tick 会把「已停止」盖成半截正文。看门狗里顺序反过来会吞掉错误文案
+（`aiErr` 自己也读 `domFrozen`），所以那条路径是**先报错、后冻结**。
+
+停止的落地形态是灰点 + 「已停止」小字，不用红字：**停止是用户的选择，不是错误**。
+
+**④ 「正在思考」：三个呼吸点 + 一句话。** 网页引擎从点发送到第一段正文可能要几十秒，中间那段
+空白是用户唯一能观察到的「它到底有没有在工作」。`setThinking(aiRow)` 把 ai 行换成
+`.wb-think`（三点依次起伏 + 「正在思考」），同时给整行加 `.thinking` 让左侧 spark 图标记呼吸；
+第一段正文一到，`setAiText()` 的 `body.innerHTML=''` 就把它整块换掉，不需要额外清理。
+`markStopped()` 里额外补了一次移除 `.wb-think`——思考阶段就被停止时，那三个点会一直转。
+
+**验收**（本地假页 `/tmp/wbfake/index.html`，全程不碰真实厂商站点）：
+
+| 场景 | 采样结果 |
+|---|---|
+| 发送中（`?delay=60000`） | `{stop:true, title:'停止生成', think:true, last:'正在思考'}` |
+| 点停止 | `{stop:false, title:'发送', think:false, stopped:true, text:'已停止', cls:'wb-row ai'}` |
+| 停止后再发一轮 | `{stop:true, think:true}` → 正常完成后 `{stop:false, think:false, 正文已落地}` |
+| 模型菜单（假引擎在清单里） | `["dsh","Gemini","ChatGPT","本地假引擎✓"]` — 无「默认」后缀、无「设为默认」 |
+| 网关未配 `apiBase` | `models()` = `["dsh","gemini-web","web:chatgpt"]`；填上端点后立刻变 5 条含 `gw` |
 
 ## 从 Chrome 搬数据（2026-10-22 落地 v1，tools/chrome-import.js）
 
