@@ -914,10 +914,45 @@
     'if(!b)return{ok:false,why:"no-send-btn"};var r=b.getBoundingClientRect();' +
     'return{ok:true,x:r.left+r.width/2,y:r.top+r.height/2}})()'
 
-  // 通用抓取：同样必须用 textContent —— 引擎室常驻屏外，innerText 在无布局时是空串
-  // 通用抓取：同样必须用 textContent —— 引擎室常驻屏外，innerText 在无布局时是空串。
-  // 选「节点数会随轮次增长」的选择器，sendWeb 才能用 count 判断有没有新回答。
-  const JS_GENERIC_SCRAPE = JS_SCRAPE_ANSWER
+  // 通用抓取（2026-11-11 重做）：**每个站点一套 DOM 契约，不能拿 Gemini 那套去套别人**。
+  // 旧版把 JS_GENERIC_SCRAPE 直接指向 JS_SCRAPE_ANSWER，等于假设「所有网页模型都长成 Gemini」。
+  // 实测代价：ChatGPT 页面里 .response-container / model-response / .model-response /
+  // message-content **全部为 0**，于是抓取恒返回 {text:'',count:0}，一轮问完既没有正文
+  // 也没有判据，用户看到的就是「发出去了，什么也没有」（2026-11-11 实测确认）。
+  // 现在的策略是**按优先级依次试**，前一级选到东西就不再往下试：
+  //   1. [class*=MarkdownRoot] —— ChatGPT 的正文容器（class 带哈希后缀，只能模糊匹配）
+  //      ⚠ 它同时装用户消息（同一棵子树），必须排除祖先 class 含 user-message 的节点
+  //   2. [data-message-author-role=assistant] —— ChatGPT 旧版结构，很多镜像站仍在用
+  //   3. article —— 「每个轮次一个 article」的通用约定
+  //   4. model-response / .model-response / .response-container —— Gemini 与仿 Gemini 的站点
+  //   5. message-content —— 最后一档兜底
+  // 仍然只能用 textContent：引擎室常驻屏外，innerText 在无布局时是空串（见上面 Gemini 段）。
+  const JS_GENERIC_SCRAPE =
+    '(function(){' +
+    'var STRIP=' + JSON.stringify(JS_SCRAPE_STRIP + ', blockquote') + ';' +
+    'var busy=[].slice.call(document.querySelectorAll("button")).some(function(b){var l=b.getAttribute("aria-label")||"";return /停止|stop/i.test(l)});' +
+    // 用户消息判定：往上爬祖先，class 里含 user-message 的就属于提问侧（ChatGPT 实测 9 个）
+    'function inUser(n){for(var p=n;p;p=p.parentElement){var c=p.className;' +
+    'if(typeof c==="string"&&/user-message/i.test(c))return true}return false}' +
+    'var cands=[[".MarkdownRoot",1],["[data-message-author-role=assistant]",0],' +
+    '["article",0],["model-response, .model-response, .response-container",0],["message-content",0]];' +
+    'var all=[];' +
+    'for(var i=0;i<cands.length;i++){' +
+    'var sel=cands[i][0]===".MarkdownRoot"?"[class*=MarkdownRoot]":cands[i][0];' +
+    'var hit=[].slice.call(document.querySelectorAll(sel));' +
+    'if(cands[i][1])hit=hit.filter(function(n){return !inUser(n)});' +
+    'if(hit.length){all=hit;break}' +
+    '}' +
+    'if(!all.length)return{text:"",count:0,busy:busy,reason:"no-container"};' +
+    'var last=all[all.length-1];' +
+    // 命中的本身可能就是正文节点（MarkdownRoot / article 常常就是），否则往里找一个
+    'var md=/MarkdownRoot/.test(last.className||"")?last:' +
+    '(last.querySelector("[class*=MarkdownRoot]")||last.querySelector(".markdown")||' +
+    'last.querySelector(".model-response-text")||last);' +
+    'var clone=md.cloneNode(true);' +
+    '[].slice.call(clone.querySelectorAll(STRIP)).forEach(function(n){if(n.parentNode)n.parentNode.removeChild(n)});' +
+    'var t=(clone.textContent||"").replace(/\\u00a0/g," ").replace(/[ \\t]+/g," ").replace(/\\n{3,}/g,"\\n\\n").trim();' +
+    'return{text:t,count:all.length,busy:busy}})()'
 
   function webScripts(adapter) {
     if (adapter === 'gemini') return { fill: jsGeminiFill, send: JS_GEMINI_SEND_BTN, scrape: JS_GEMINI_SCRAPE }
@@ -1030,19 +1065,32 @@
     const base = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
     const baseText = (base && base.text) || ''
     await realClick(s.wv, btn.x, btn.y)
-    // 阶段一：等站点真的开始生成（busy 由 false 变 true），最多 6 秒
+    // 阶段一：等站点真的开始生成，最多 6 秒。两个信号任一成立就算开始：
+    //   ① busy 由 false 变 true（Gemini 有「停止回答」按钮，这是最干净的边沿）
+    //   ② 正文相对 baseText 变了（ChatGPT 整页**没有**停止按钮，busy 恒为 false ——
+    //      2026-11-11 实测 stopBtns:0，[aria-busy=true] 命中的是「打开个人资料菜单」）
+    // 只有 ① 而站点没有停止键时，这里会白等满 6 秒才进阶段二，虽然不致命但让首字延迟
+    // 多出 6 秒；所以必须补 ②。
     let started = false
+    let sawBusy = false
     for (let i = 0; i < 30; i++) {
       await new Promise(r => setTimeout(r, 200))
       if (sendAborted()) return stopReason()   // 用户点了停止：立刻让路，别把它拖到满
       const sc = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
-      if (sc && sc.busy) { started = true; break }
+      if (sc && sc.busy) { started = true; sawBusy = true; break }
+      const pt = (sc && sc.text || '').trim()
+      if (pt && pt !== baseText) { started = true; break }
     }
     // 有些站点没有「停止」按钮（通用适配器就是猜的），识别不到 busy 不算失败，
     // 退回到「正文变化」判断即可，别把一个可用的站点判死。
     void started
-    // 阶段二：等生成结束（busy 变 false）并拿到正文；正文变化中就持续刷新预览
+    // 阶段二：等生成结束并拿到正文；正文变化中就持续刷新预览。
+    // 收尾条件分两种（这是 ChatGPT 能用的关键）：
+    //  · 见过 busy 的站点：busy 变 false + 正文连续 3 轮（1.05s）不变 —— 原逻辑不变。
+    //  · 从没见 busy 的站点：正文必须连续 8 轮（2.8s）不变才收尾。因为流式正文在两轮
+    //    350ms 之间可能恰好重复（标点/空行落地的那一拍），1.05s 会把半截回答截断。
     let last = '', stable = 0
+    const need = sawBusy ? 3 : 8
     for (let i = 0; i < 600; i++) {
       await new Promise(r => setTimeout(r, 350))
       if (sendAborted()) return stopReason()   // 同上：停止是一条快速退出的路，不是等满 210 秒
@@ -1051,7 +1099,7 @@
       const t = (sc.text || '').trim()
       if (t && t !== baseText && t !== last) { last = t; stable = 0; setAiText(aiRow, t, true) }
       else if (t && t === last) stable++
-      if (!sc.busy && last && stable >= 3) break
+      if (!sc.busy && last && stable >= need) break
     }
     setAiText(aiRow, last, false)
     if (last) chatPush(eng.id, { role: 'ai', text: last, ts: Date.now() })

@@ -1060,6 +1060,56 @@ CDP 点击仍能送达、**「停止回答」按钮也会出现**——唯独渲
 | 模型菜单（假引擎在清单里） | `["dsh","Gemini","ChatGPT","本地假引擎✓"]` — 无「默认」后缀、无「设为默认」 |
 | 网关未配 `apiBase` | `models()` = `["dsh","gemini-web","web:chatgpt"]`；填上端点后立刻变 5 条含 `gw` |
 
+### 通用抓取：一个站点一套契约，不能拿 Gemini 那套套别人（2026-11-11，yanhao 报「还是不行」）
+
+上一节 ⑤ 写的「抓取口径统一成最后一个 `.response-container`」，**只对 Gemini 成立**。
+当时的做法是把 `JS_GENERIC_SCRAPE` 直接指向 `JS_SCRAPE_ANSWER` —— 等于声明「所有网页模型
+都长成 Gemini 的样子」。代价在 ChatGPT 上暴露得很彻底（2026-11-11 实测）：
+
+| 选择器（ChatGPT 对话页） | 命中 |
+|---|---|
+| `.response-container` | **0** |
+| `model-response` / `.model-response` | **0** |
+| `message-content` | **0** |
+| `article` / `[data-message-author-role]` | **0** |
+| `[class*=MarkdownRoot]` | **3**（其中 1 个是用户消息） |
+
+于是 `scrape` 恒返回 `{text:'',count:0,busy:false,reason:'no-container'}`，一轮问完既没有正文、
+也没有任何可判定的信号。用户看到的正是「发出去了，什么也没有」。
+
+**① 按优先级依次试，前一级选到就不再往下。** `JS_GENERIC_SCRAPE` 现在的候选链：
+
+1. `[class*=MarkdownRoot]` —— ChatGPT 的正文容器（class 带哈希后缀，只能模糊匹配）。
+   ⚠ **它同时装用户消息**，必须排除「祖先 class 含 `user-message`」的节点，
+   否则抓到的是自己刚问的那句
+2. `[data-message-author-role=assistant]` —— ChatGPT 旧版结构，很多镜像站仍在用
+3. `article` —— 「每个轮次一个 article」的通用约定
+4. `model-response` / `.model-response` / `.response-container` —— Gemini 与仿 Gemini 的站点
+5. `message-content` —— 最后一档兜底
+
+命中后仍然 clone → 剥 `STRIP`（这次多剥一层 `blockquote`）→ `textContent` 归一空白。
+**不动 `JS_GEMINI_SCRAPE`**：Gemini 那条路实测是好的，不做没必要的改动。
+
+**② busy 判据在 ChatGPT 上不存在，收尾条件必须能不带它工作。** ChatGPT 整页**没有**「停止回答」
+按钮（实测 `stopBtns:0`；`[aria-busy=true]` 命中的是「打开个人资料菜单」）。原逻辑两处依赖它：
+
+- 阶段一（等开始）只认 busy 由 false→true，于是白等满 6 秒才进下一段。现在补一条
+  「正文相对 `baseText` 发生变化」也算开始。
+- 阶段二（等结束）的 `stable >= 3`（1.05 秒）在没有 busy 的站点上太短 —— 流式正文在两拍
+  350ms 之间可能恰好重复（标点/空行落地的那一拍），会把半截回答截断。现在按
+  `sawBusy ? 3 : 8` 取阈值：见过停止按钮的站点仍是 1.05 秒，没见过的等 2.8 秒。
+  这里**没有**退回「数节点变多」或「给旧节点打标记」—— 那两种判据在 Gemini 上都实测失败过。
+
+**验收**（两个本地假页，全程不碰真实厂商站点）：
+
+| 假页 | 契约 | 结果 |
+|---|---|---|
+| `/tmp/wbfake/index.html?delay=4000` | Gemini 式：`.ql-editor` + 「停止回答」按钮 + 唯一 `.response-container` | 正文落地「本地回答 #1：…」，busy 边沿收尾，`stop` 回弹 |
+| `/tmp/wbfake-chatgpt/index.html` | ChatGPT 式：`#prompt-textarea` + `[class*=MarkdownRoot]` + `user-message` 祖先 + **无停止按钮** + 四段流式 | 逐段预览正常，约 4 秒后收尾，正文完整，行内不含用户自己那句 |
+
+真实 ChatGPT 页面**只读**复核（`POST /eval`，未点击、未发送）：新脚本 `count:2`、
+`text` 长度 468，开头是助手回答「对，评论说得没错…」，说明用户消息被正确排除。
+
 ## 从 Chrome 搬数据（2026-10-22 落地 v1，tools/chrome-import.js）
 
 **先纠正一个期待**：没有「实时同步」。Chrome 的数据是本地 profile 里的文件 + 系统钥匙串里的
