@@ -965,6 +965,37 @@ webContents 降频：计时器降频、**渲染管线停摆**（rAF 不回调、
 前台，这次调用是空操作；删掉它的收益无法在不碰真实站点的前提下验证不回归，**所以留着**。
 要动它是另一件事：先证明「只靠 `wc-unthrottle` 就能在窗口失焦时把点击送进屏外 guest」。
 
+### 节流开关的两个必要条件（2026-11-11 晚，yanhao 又报「网页端没有新对话」）
+
+上一节把「解除节流」当成一次 IPC 就够的事，**那是错的**。逐项对照实验（同一屏外 wrap、
+同一份 rAF 探针，每次只改一个变量）给出结论：
+
+| 创建时带 `webpreferences="backgroundThrottling=no"` | 调 `unthrottle()` | 3 秒 rAF |
+|---|---|---|
+| 否 | 是 | **0** |
+| 是 | 否 | 0~3（首次导航后即回落到节流态） |
+| **是** | **是** | **370~480** |
+
+所以是**两条、缺一不可**：`webpreferences` 是渲染器的出生声明（只有它声明过，
+运行期那条 `setBackgroundThrottling(false)` 才作用得上）；`unthrottle()` 是每次导航
+之后的重申（节流状态 per-renderer、不跨导航继承）。`ensureSlot()` 里现在两条都在，
+`did-start-loading` 复位 / `dom-ready` 重申那对钩子保持不变。
+
+**同一轮还修了两处「状态复用把自己锁死」的路径**，它们是同一个 `#wb-layer` 生命周期里
+的必然结果，不是罕见竞态：
+
+- `ensureLayer()`：层若已脱离文档，必须重建，不能把游离的 div 接着用 —— 否则后建的 wrap
+  全挂在一个没人认领的节点上，webview 一律「不在文档里」。
+- `ensureSlot()`：Map 里的条目要先验活（`wrap.isConnected && wv.isConnected`），
+  否则 stop + remove + delete 后重建。留着僵尸条目会让 `ensureSlot` 直接返回它，
+  之后每一次 `executeJavaScript` 都抛 `The WebView must be attached to the DOM…`。
+
+**这一轮真正推翻的前提**：我此前所有「重启应用」都是无效的 —— `pkill -f
+"openloom/node_modules/electron"` 匹配不到实际在跑的那个进程（它的路径是
+`~/.workbuddy/binaries/node/workspace/extdeps/node_modules/electron/...`），
+于是**改了十几轮代码，跑的始终是早上 9:37 启动的那个旧实例**。以后重启 OpenLoom 一律先
+`lsof -nP -iTCP:8787 -sTCP:LISTEN` 取真实 PID 再 `kill`，不要靠 `pkill -f` 猜。
+
 ### 三条管路各自的断点（2026-11-10，yanhao 报「管路不通」）
 
 用户一句话说了三个故障：「Gemini 长时间无响应，dsh 直接报错（插件中要可以设置默认用哪个模型）」。
