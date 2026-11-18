@@ -37,9 +37,26 @@ contextBridge.exposeInMainWorld('shellBridge', {
   // 真实受信点击（主进程 CDP Input 域）：屏外 / visibility:hidden 的 webview 也能收到，
   // sendInputEvent 在那种状态下路由全丢。AI 工作台的引擎室靠这条常驻屏外。
   cdpClick: (wcId, x, y) => ipcRenderer.invoke('wc-cdp-click', wcId, x, y),
+  // 真实受信按键（CDP Input 域）：发送键找不到时的兜底 —— 编辑器回车就发，这条路不依赖
+  // 按钮存在、不依赖按钮位置、不依赖本地化文案（2026-11-18）
+  cdpKey: (wcId, key) => ipcRenderer.invoke('wc-cdp-key', wcId, key || 'Enter'),
   // 关掉某 webContents 的后台节流（2026-11-11）：引擎室永久屏外，不关节流时渲染管线停摆，
   // 发出去的消息正文永远不落地。运行期生效，不用重建 webview、不用抢窗口焦点。
   unthrottle: (wcId) => ipcRenderer.invoke('wc-unthrottle', wcId),
+  // 网络层只读旁听（2026-11-18）：用 CDP Network 域看「这次提交发出去了没有 / 回答结束没有」，
+  // 拿回的是站点自己的 SSE 原文。只读、不拦截、不改写、不重放私有接口。
+  // 传 match 是端点**路径特征**的正则源码（如 'StreamGenerate|/generate'），不是整条 URL。
+  netWatch: (wcId, opts) => ipcRenderer.invoke('wc-net-watch', wcId, opts || {}),
+  netUnwatch: (wcId) => ipcRenderer.invoke('wc-net-unwatch', wcId),
+  netState: (wcId) => ipcRenderer.invoke('wc-net-state', wcId),
+  // 事后取一次响应体（2026-11-18）：数据静默之后，那条请求的正文可能还在 CDP 缓冲里。
+  netBody: (wcId, requestId) => ipcRenderer.invoke('wc-net-body', wcId, requestId),
+  // 订阅旁听事件：返回取消订阅函数（契约 v1.1 资源托管，插件停用时要能摘干净）
+  onNetEvent: (cb) => {
+    const h = (_e, p) => cb(p)
+    ipcRenderer.on('wc-net:event', h)
+    return () => ipcRenderer.removeListener('wc-net:event', h)
+  },
   // ===== 原生驾驶舱 · 转接通道（dsh / 网关流式）=====
   focusWindow: () => ipcRenderer.invoke('win-focus'),
   // 红绿灯显隐（macOS）：侧边栏收起时连窗口按钮一起收（2026-10-22）

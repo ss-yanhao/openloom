@@ -183,9 +183,18 @@
       // 真实受信点击（主进程 CDP Input 域，isTrusted=true）：屏外 / 隐藏的 webview 也送达，
       // sendInputEvent 做不到 —— AI 工作台的引擎室靠这条常驻屏外（2026-11-09）
       cdpClick: (wcId, x, y) => (host.cdpClick ? host.cdpClick(wcId, x, y) : Promise.resolve({ ok: false })),
+      // 真实受信按键（2026-11-18）：发送键找不到时回车兜底，不依赖按钮存在与文案
+      cdpKey: (wcId, key) => (host.cdpKey ? host.cdpKey(wcId, key || 'Enter') : Promise.resolve({ ok: false })),
       // 关掉某 webContents 的后台节流（2026-11-11）：屏外 webview 被节流时渲染管线停摆，
       // 正文永远不落地。运行期生效，不需要重建 webview（webpreferences 只在 attach 时读）。
       unthrottle: (wcId) => (host.unthrottle ? host.unthrottle(wcId) : Promise.resolve({ ok: false })),
+      // 网络层只读旁听（2026-11-18）：CDP Network 域看提交请求的起止，顺带取回 SSE 原文。
+      // 只读，不拦截不改写 —— 与「抽 token 从外部重放私有接口」是两件事，别混着用。
+      netWatch: (wcId, opts) => (host.netWatch ? host.netWatch(wcId, opts || {}) : Promise.resolve({ ok: false })),
+      netUnwatch: (wcId) => (host.netUnwatch ? host.netUnwatch(wcId) : Promise.resolve({ ok: false })),
+      netState: (wcId) => (host.netState ? host.netState(wcId) : Promise.resolve({ ok: false, watching: false, pending: [] })),
+      netBody: (wcId, requestId) => (host.netBody ? host.netBody(wcId, requestId) : Promise.resolve({ ok: false })),
+      onNetEvent: (cb) => (host.onNetEvent ? host.onNetEvent(cb) : () => {}),
       sendToWebview: (wv, ch, ...args) => { host.sendToWebview && host.sendToWebview(wv, ch, ...args) },
       captureActive: (opts) => host.captureActive(opts),
       // 系统选目录（插件菜单「保存位置…」用）：{ ok, path } | { ok:false, canceled:true }

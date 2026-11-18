@@ -269,7 +269,60 @@
   // ===== 模型清单（2026-10-22 定稿）=====
   // **单一真相源 = 设置 · AI 工作台里的那张清单**：设置里有什么，模型下拉里就只有什么。
   // 旧的硬编码三件套（gemini-web / dsh / gw）已废——那正是「设置加了模型但选不到」的根因。
-  const WEB_ADAPTERS = { 'gemini.google.com': 'gemini' }   // 逐站点验证过的网页驱动；其余走通用适配
+  const WEB_ADAPTERS = { 'gemini.google.com': 'gemini', 'chatgpt.com': 'chatgpt' }   // 逐站点验证过的网页驱动；其余走通用适配
+  // 每个站点「提交请求长什么样」——**只写端点路径特征，不写整条 URL**（换域名不会失效），
+  // 也不需要读包分析：这两条是公开的、长期稳定的路由（2026-11-18）。
+  // 有了它，「这次到底有没有发出去」不再靠猜 DOM（Gemini 空输入框时发送键压根不存在、
+  // ChatGPT 整页没有停止按钮 —— 都是猜不准的地方），而是问网络：请求发出了没有、结束了没有。
+  const NET_HINTS = {
+    gemini: 'StreamGenerate|BardChatUi|assistant\\.lamda',
+    chatgpt: '/backend-api/conversation|/backend-anon/conversation',
+  }
+  function netHintOf(adapter, cfg) {
+    // 条目自带 netHint 优先（站点自己声明，设置页以后也能填），其次按适配器查表
+    const own = cfg && typeof cfg.netHint === 'string' ? cfg.netHint.trim() : ''
+    if (own) return own
+    return NET_HINTS[adapter] || ''
+  }
+
+  // 从 SSE 响应体里捞正文（2026-11-18）。**只在 DOM 抓不到东西时当兜底**：
+  // DOM 是站点渲染后的成品（格式、引用、代码块都齐），SSE 是原始增量（字段名各家不同）。
+  // 但「DOM 一个节点都没有」这种情况真实存在（ChatGPT 的 class 哈希一轮换就全空），
+  // 那时能退回原始流捞点东西，总比报「未抓到回复」好。
+  // 覆盖四种常见形状；认不出来就返回空串，不猜。
+  function sseText(body) {
+    const s = String(body || '')
+    if (!s) return ''
+    const out = []
+    for (const line of s.split('\n')) {
+      const t = line.trim()
+      if (!t.startsWith('data:')) continue
+      const raw = t.slice(5).trim()
+      if (!raw || raw === '[DONE]') continue
+      let j = null
+      try { j = JSON.parse(raw) } catch (_e) { continue }
+      let piece = ''
+      try {
+        if (j.delta && typeof j.delta.content === 'string') piece = j.delta.content
+        else if (j.choices && j.choices[0] && j.choices[0].delta && typeof j.choices[0].delta.content === 'string') piece = j.choices[0].delta.content
+        else if (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) {
+          piece = j.candidates[0].content.parts.map((p) => (p && p.text) || '').join('')
+        } else if (typeof j.text === 'string') piece = j.text
+        else if (typeof j.content === 'string') piece = j.content
+      } catch (_e) { piece = '' }
+      if (piece) out.push(piece)
+    }
+    // 有些站点整段 JSON 不带 data: 前缀（一次返回完），最后再试一次整体解析
+    if (!out.length) {
+      try {
+        const j = JSON.parse(s)
+        const c = j && ((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) ||
+          (typeof j.text === 'string' && j.text) || (typeof j.content === 'string' && j.content))
+        if (c) out.push(c)
+      } catch (_e) { /* 不是整体 JSON，算了 */ }
+    }
+    return out.join('').trim()
+  }
   function hostOf(url) {
     try { return new URL(url).hostname.replace(/^www\./, '') } catch (_e) { return '' }
   }
@@ -840,15 +893,37 @@
     // 字符串再包一层引号，插进编辑器就变成「"你好世界"」——用户提问里凭空多一对引号。
     // 2026-11-09 复现并修正。
     const json = JSON.stringify(text)
+    // 2026-11-18：**优先调 Quill 自己的 API**。原来只用 execCommand，那是「改 DOM」而不是
+    // 「改数据模型」——两者会分叉。实测过一次极端状态：Quill 模型里 5541 字、DOM 里只剩
+    // 18 字，于是页面看起来是空的、发送键却是灰的（框架认为输入有问题）。
+    // Quill 实例在 `.ql-container.__quill`（也在 `rich-textarea.__quill`），
+    // `.ql-editor` 上只有 `__blot`，别找错地方。
     return '(function(){try{' +
       'const el=document.querySelector(".ql-editor[contenteditable=true]");' +
       'if(!el)return{ok:false,why:"no-editor"};' +
+      'var q=null;' +
+      'try{var c=el.closest(".ql-container")||document.querySelector(".ql-container");' +
+      'if(c&&c.__quill)q=c.__quill}catch(_e){}' +
+      'if(!q){try{var rt=document.querySelector("rich-textarea");' +
+      'if(rt&&rt.__quill)q=rt.__quill}catch(_e){}}' +
+      'if(q&&typeof q.setText==="function"){' +
+      'try{' +
+      'q.setText(' + json + ');' +
+      'if(typeof q.setSelection==="function"&&typeof q.getLength==="function"){' +
+      'try{q.setSelection(q.getLength()-1,0)}catch(_e){}}' +
+      'el.focus();' +
+      'var got=typeof q.getText==="function"?String(q.getText()):"";' +
+      // 模型读回来是权威答案：写进去了才算真的写进去
+      'if(got.indexOf(String(' + json + ').slice(0,12))>=0||got.length>1){return{ok:true,via:"quill",modelLen:got.length}}' +
+      '}catch(e1){try{return{ok:false,why:"quill:"+e1.message}}catch(_e){}}' +
+      '}' +
+      // 拿不到实例 / 实例调用失败 → 回落到老的 execCommand 路径（不追求完美，只求别更差）
       'el.focus();' +
       'document.execCommand("selectAll",false,null);' +
       'document.execCommand("delete",false,null);' +
       'document.execCommand("insertText",false,' + json + ');' +
       'el.dispatchEvent(new Event("input",{bubbles:true}));' +
-      'return{ok:true}' +
+      'return{ok:true,via:"execCommand"}' +
       '}catch(e){return{ok:false,why:"err:"+e.message}}})()'
   }
 
@@ -891,7 +966,13 @@
     'return{text:t,count:all.length,busy:busy}})()'
   const JS_GEMINI_SCRAPE = JS_SCRAPE_ANSWER
 
-  // 通用填充：textarea / input 走原生 value setter（React 受控组件才认），contenteditable 走 execCommand
+  // 通用填充：textarea / input 走原生 value setter（React 受控组件才认），contenteditable 走
+  // 「先找框架自己的编辑器实例，找不到再 execCommand」（2026-11-18）。
+  // 为什么加前一半：contenteditable 站点几乎都是 ProseMirror / Lexical / Quill 这类编辑器，
+  // 光改 DOM 会让「页面显示的内容」与「框架认为的内容」分叉。ProseMirror 的实例挂在
+  // 编辑器 DOM 的 `pmViewDesc`（新版）或 `.ProseMirror` 自身的 `pmViewDesc.spec` 链上，
+  // 但各版本路径不同 —— 所以这里**从 DOM 反查**：拿 view 之后走 `state.doc` 与 dispatch，
+  // 这才是编辑器认可的一次输入。取不到就老实回落 execCommand，不冒险。
   function jsGenericFill(text) {
     return '(function(){try{var sels=' + JSON.stringify(INPUT_SELECTORS) + ';var el=null;' +
       'for(var i=0;i<sels.length;i++){var c=document.querySelector(sels[i]);' +
@@ -901,8 +982,31 @@
       'if(el.tagName==="TEXTAREA"||el.tagName==="INPUT"){' +
       'var proto=el.tagName==="TEXTAREA"?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;' +
       'var d=Object.getOwnPropertyDescriptor(proto,"value");d.set.call(el,' + JSON.stringify(text) + ')}' +
-      'else{document.execCommand("selectAll",false,null);' +
-      'document.execCommand("insertText",false,' + JSON.stringify(text) + ')}' +
+      'else{' +
+      // ① ProseMirror：任何挂在上面的 view 都能通过 pmViewDesc 找到；找不到就跳过这一档
+      'var donePM=false;' +
+      'try{' +
+      'var v=null;' +
+      'for(var n=el;n;n=n.parentElement){' +
+      'if(n.pmViewDesc&&n.pmViewDesc.node&&n.pmViewDesc.node.type){v=n.pmViewDesc;break}' +
+      'if(n.classList&&n.classList.contains("ProseMirror")&&n.pmViewDesc){v=n.pmViewDesc;break}' +
+      '}' +
+      // 有些版本把 view 放在 DOM 的 editorView 属性上
+      'if(!v&&el.editorView)v={editor:el.editorView};' +
+      'var view=v&&(v.editor||v.view||v);' +
+      'if(view&&view.state&&view.dispatch&&typeof view.dispatch==="function"){' +
+      'var doc=view.state.doc;' +
+      'var tr=view.state.tr.replaceWith(0,doc.content.size,' +
+      'view.state.schema.text(String(' + JSON.stringify(text) + ')));' +
+      'view.dispatch(tr);' +
+      'donePM=true' +
+      '}' +
+      '}catch(_pm){}' +
+      'if(!donePM){' +
+      'document.execCommand("selectAll",false,null);' +
+      'document.execCommand("insertText",false,' + JSON.stringify(text) + ')' +
+      '}' +
+      '}' +
       'el.dispatchEvent(new Event("input",{bubbles:true}));' +
       'return{ok:true}}catch(e){return{ok:false,why:"err:"+e.message}}})()'
   }
@@ -954,8 +1058,7 @@
     'var t=(clone.textContent||"").replace(/\\u00a0/g," ").replace(/[ \\t]+/g," ").replace(/\\n{3,}/g,"\\n\\n").trim();' +
     'return{text:t,count:all.length,busy:busy}})()'
 
-  function webScripts(adapter) {
-    if (adapter === 'gemini') return { fill: jsGeminiFill, send: JS_GEMINI_SEND_BTN, scrape: JS_GEMINI_SCRAPE }
+  function webScripts(adapter) {    if (adapter === 'gemini') return { fill: jsGeminiFill, send: JS_GEMINI_SEND_BTN, scrape: JS_GEMINI_SCRAPE }
     return { fill: jsGenericFill, send: JS_GENERIC_SEND_BTN, scrape: JS_GENERIC_SCRAPE }
   }
 
@@ -1025,6 +1128,121 @@
   // 仍然保留 focusWindow()：窗口不在前台时 guest 也收不到输入事件（2026-11-09 实测
   // 「同一段代码，窗口失焦就跑不动、点完静默无反应」）。用户此刻正在面板里敲回车，
   // 窗口本来就该在前台，这一次聚焦不会打断他。
+  // 旁听这一轮的提交请求（2026-11-18）。返回一个「这一轮的观察窗」：
+  //   window.waitStart(ms)              → 提交请求出现了没有（「到底有没有发出去」的确定答案）
+  //   window.waitDone(id, ms, quietMs)  → 那条请求安静下来了没有（end / quiet / failed）
+  //   window.stop()                     → 摘掉监听与旁听，不留下悬挂的 IPC
+  // 全部是**被动观察**：不拦截、不改写、不在页面里注入任何东西。match 用的是端点路径特征，
+  // 站点换域名不会失效；换路径才会失效 —— 那时 waitStart 超时，插件退回原来的 DOM 判据，
+  // 用户看到的仍然是结果，只是慢一点。三件事各有一个确定的答案：
+  //   · 「发出去了没有」→ 有没有 start 事件
+  //   · 「还在出字没有」→ dataReceived 的最后一拍距今多久（**流式响应唯一可靠的信号**）
+  //   · 「回答完了没有」→ 数据静默超过 quietMs，或响应已被标记结束
+  // 它不解析正文（那是 DOM 与 sseText 的事），只负责把「什么时候该停」说清楚。
+  // 装不上就返回 null，调用方老实走 DOM 判据 —— 这是降级，不是失败。
+  function watchNet(s, adapter, cfg) {
+    const hint = netHintOf(adapter, cfg)
+    if (!hint || !ctx.netWatch || !s || !s.wv) return null
+    let wcId = 0
+    try { wcId = s.wv.getWebContentsId() } catch (_e) { return null }
+    if (!wcId) return null
+    const order = []            // 按出现顺序的 requestId
+    const st = new Map()        // requestId -> {url,at,bytes,chunks,lastDataAt,body,over,failed}
+    const waiters = new Set()
+    const wake = () => { for (const f of [...waiters]) { try { f() } catch (_e) {} } }
+    let off = null
+    try {
+      off = ctx.onNetEvent((p) => {
+        if (!p || p.wcId !== wcId) return
+        const id = p.requestId
+        if (p.kind === 'start') {
+          if (!st.has(id)) order.push(id)
+          st.set(id, { url: p.url || '', at: Date.now(), bytes: 0, chunks: 0, lastDataAt: 0, body: null, over: false, failed: '' })
+        } else if (p.kind === 'data') {
+          const e = st.get(id)
+          if (e) { e.bytes = p.bytes || e.bytes; e.chunks = p.chunks || e.chunks; e.lastDataAt = Date.now() }
+        } else if (p.kind === 'end') {
+          const e = st.get(id)
+          if (e) { e.body = p.body || ''; e.over = true; if (!e.lastDataAt) e.lastDataAt = Date.now() }
+        } else if (p.kind === 'failed') {
+          const e = st.get(id)
+          if (e) { e.failed = p.error || 'failed' }
+        } else return
+        wake()
+      })
+    } catch (_e) { off = null }
+    const ready = ctx.netWatch(wcId, { match: hint }).catch(() => null)
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+    const until = async (pred, ms) => {
+      const t0 = Date.now()
+      while (Date.now() - t0 < ms) {
+        if (pred()) return true
+        await Promise.race([new Promise((r) => { waiters.add(r); setTimeout(() => waiters.delete(r), 400) }), sleep(100)])
+      }
+      return pred()
+    }
+    const latest = () => (order.length ? st.get(order[order.length - 1]) : null)
+    return {
+      wcId,
+      ready,
+      hint,
+      // 等提交请求出现（默认 6 秒）。返回 {requestId, url} 或 null。
+      async waitStart(ms) {
+        if (!(await ready)) return null
+        const ok = await until(() => order.length > 0, ms)
+        if (!ok) return null
+        const id = order[order.length - 1]
+        return { requestId: id, url: (st.get(id) || {}).url || '' }
+      },
+      // 等这条请求「安静下来」。三个返回理由，调用方按自己的意思处理：
+      //   end   —— 站点正常收了尾（有完整体，可能能从中捞正文）
+      //   quiet —— 有数据、然后连续 quietMs 没有新数据（SSE 被服务端关连接的常态）
+      //   failed—— 失败了且从没来过数据（真的没发出去）
+      // 返回 null 表示等到 ms 上限也没结论。
+      async waitDone(requestId, ms, quietMs) {
+        const quiet = quietMs || 1400
+        const t0 = Date.now()
+        const check = () => {
+          const e = st.get(requestId) || latest()
+          if (!e) return null
+          if (e.over) return { why: 'end', body: e.body || '', bytes: e.bytes }
+          const idle = e.lastDataAt ? Date.now() - e.lastDataAt : 0
+          if (e.bytes > 0 && idle >= quiet) return { why: 'quiet', body: '', bytes: e.bytes }
+          if (e.failed && !e.bytes) return { why: 'failed', error: e.failed, bytes: 0 }
+          return null
+        }
+        const t0check = check()
+        if (t0check) return t0check
+        while (Date.now() - t0 < ms) {
+          await Promise.race([new Promise((r) => { waiters.add(r); setTimeout(() => waiters.delete(r), 300) }), sleep(150)])
+          const r = check()
+          if (r) return r
+        }
+        return null
+      },
+      // 数据静默之后，再去问一次「那条请求的正文还在不在」（2026-11-18）。
+      // quiet 只能证明「不再有数据」，正文得另外取；站点改版、DOM 里什么都没有时，
+      // 这是唯一还能出结果的路。取不到就返回空串，不做假设。
+      async fetchBody(requestId) {
+        if (!ctx.netBody) return ''
+        try {
+          const r = await ctx.netBody(wcId, requestId)
+          return (r && r.ok && r.body) || ''
+        } catch (_e) { return '' }
+      },
+      lastStart() {
+        const e = latest()
+        return e ? { url: e.url, at: e.at } : null
+      },
+      stop() {
+        try { if (off) off() } catch (_e) {}
+        off = null
+        waiters.clear()
+        try { ctx.netUnwatch(wcId) } catch (_e) {}
+      },
+    }
+  }
+
   async function sendWeb(eng, text, aiRow) {
     const cfg = readList().find(w => w.id === eng.itemId)
     if (!cfg) throw new Error('模型清单里找不到「' + eng.name + '」')
@@ -1036,6 +1254,19 @@
     // 这里**不是等待、不是探测、不是超时** —— 开关关掉之后渲染管线就一定在跑，
     // 所以既没有要等的状态，也没有要报的错（2026-11-11 重做）。
     await unthrottleSlot(s)
+    // 旁听这一轮的提交请求（2026-11-18）。这一层回答的是「发出去没有 / 答完没有」——
+    // 两个在 DOM 上根本测不准的问题（ChatGPT 没有停止按钮、Gemini 空输入框时发送键不存在）。
+    const net = watchNet(s, eng.adapter, cfg)
+    try {
+      return await sendWebInSlot(eng, s, js, net, text, aiRow)
+    } finally {
+      if (net) net.stop()
+    }
+  }
+
+  // sendWeb 的主体。拆出来的目的只有一个：让 net 的生命周期在一个 try/finally 里说清楚，
+  // 不管成功、失败、被停止，旁听都被摘干净（不然 wcId 复用后旧监听会接到别人的请求）。
+  async function sendWebInSlot(eng, s, js, net, text, aiRow) {
     // 共享标签 / 划词引用 → 摘要文本直接并进问题（不再上传整页源码：附件编排慢且脆，
     // 一个 1.5MB HTML 对 8K 上下文的模型也是纯浪费）。摘要 ~6K 字/页，稳。
     // 无绑定也可能有划词引用 → 这里不再用 bindings.length 做前置判断
@@ -1052,38 +1283,89 @@
       if (btn && btn.why === 'still-busy') throw new Error('上一个问题还在生成，等它结束再发')
       await new Promise(r => setTimeout(r, 100))
     }
-    if (!btn || !btn.ok) {
-      const why = btn && btn.why
-      if (why === 'send-disabled') throw new Error('发送按钮是灰的：编辑器的内容没被站点接受，重试一次')
-      throw new Error('找不到发送按钮（页面上共 ' + ((btn && btn.total) || 0) + ' 个按钮，可见 ' +
-        ((btn && btn.visible) || 0) + ' 个都没有 send 语义，该站点可能还没适配）')
-    }
     // 发送前记下「上一轮回答的正文」。**判据不是节点数、也不是打标记**（两种都实测失败：
     // Gemini 只有一个 .response-container 且 Angular 复用该节点），而是「停止回答」按钮：
     // 点击后它会从「发送」变成「停止回答」，生成完再变回来。所以只认「先 busy、后不 busy
     // 且正文非空」这条边沿；baseText 只用来挡掉「站点根本没接住这次点击」时抓到旧答案。
     const base = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
     const baseText = (base && base.text) || ''
-    await realClick(s.wv, btn.x, btn.y)
-    // 阶段一：等站点真的开始生成，最多 6 秒。两个信号任一成立就算开始：
+    // 点：按钮找得到就点按钮，找不到就回车（2026-11-18）。
+    // 以前按钮找不到就直接抛「该站点可能还没适配」—— 那可是**把一条能走的路堵死**：
+    // 多数编辑器回车就发。回车走 CDP 真按键（ctx.cdpKey），不依赖按钮存在、不依赖位置、
+    // 不依赖本地化文案。
+    let sendVia = 'click'
+    if (btn && btn.ok) {
+      await realClick(s.wv, btn.x, btn.y)
+    } else {
+      const why = btn && btn.why
+      if (why === 'send-disabled') {
+        // 按钮在但灰着：回车通常也发不出去，但试一次很便宜，失败再报准确原因
+        try { await ctx.cdpKey(s.wv.getWebContentsId(), 'Enter') } catch (_e) {}
+        sendVia = 'enter(disabled)'
+      } else {
+        if (!ctx.cdpKey) {
+          throw new Error('找不到发送按钮（页面上共 ' + ((btn && btn.total) || 0) + ' 个按钮，可见 ' +
+            ((btn && btn.visible) || 0) + ' 个都没有 send 语义，该站点可能还没适配）')
+        }
+        try { await ctx.cdpKey(s.wv.getWebContentsId(), 'Enter') } catch (e2) {
+          throw new Error('找不到发送按钮，回车也没能送出去：' + String((e2 && e2.message) || e2))
+        }
+        sendVia = 'enter'
+      }
+    }
+    // 阶段一：等站点真的开始生成。**首选网络旁听**（2026-11-18）—— 提交请求出现了，
+    // 就是「发出去了」的确定答案，不需要猜按钮颜色、猜 class、猜本地化文案。
+    // 旁听不可用（没配 hint / 装不上 / 站点换了端点）才退回原来的 DOM 判据：
     //   ① busy 由 false 变 true（Gemini 有「停止回答」按钮，这是最干净的边沿）
     //   ② 正文相对 baseText 变了（ChatGPT 整页**没有**停止按钮，busy 恒为 false ——
     //      2026-11-11 实测 stopBtns:0，[aria-busy=true] 命中的是「打开个人资料菜单」）
-    // 只有 ① 而站点没有停止键时，这里会白等满 6 秒才进阶段二，虽然不致命但让首字延迟
-    // 多出 6 秒；所以必须补 ②。
     let started = false
     let sawBusy = false
-    for (let i = 0; i < 30; i++) {
-      await new Promise(r => setTimeout(r, 200))
-      if (sendAborted()) return stopReason()   // 用户点了停止：立刻让路，别把它拖到满
-      const sc = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
-      if (sc && sc.busy) { started = true; sawBusy = true; break }
-      const pt = (sc && sc.text || '').trim()
-      if (pt && pt !== baseText) { started = true; break }
+    let sawNet = null
+    if (net) {
+      sawNet = await net.waitStart(6000)
+      if (sawNet) started = true
+    }
+    if (!started) {
+      // 网络已确认提交请求出现时这里最多只走几拍，不是空等 6 秒：`sawNet` 有值就是
+      // 「确定发出去了」，DOM 那条判据只是补一个 busy 边沿（它能让收尾阈值更好）。
+      for (let i = 0; i < 30; i++) {
+        await new Promise(r => setTimeout(r, 200))
+        if (sendAborted()) return stopReason()   // 用户点了停止：立刻让路，别把它拖到满
+        const sc = await s.wv.executeJavaScript(js.scrape, false).catch(() => null)
+        if (sc && sc.busy) { started = true; sawBusy = true; break }
+        const pt = (sc && sc.text || '').trim()
+        if (pt && pt !== baseText) { started = true; break }
+        if (sawNet) break   // 网络这一侧已经给了确定答案，DOM 这边没必再耗
+      }
+    }
+    // 「点了但一点反应都没有」与「点了但正文永远不落地」要分开报（2026-11-18）。
+    // 前者多半是这一下没送到（按钮被别的层盖住、或回车被编辑器当换行吃掉了），
+    // 后者是站点接住了、只是不吐正文 —— 两种的下一步动作完全不同，不能糊成一句话。
+    if (!started && net && !sendAborted()) {
+      throw new Error(sendVia === 'enter'
+        ? '回车没能把消息送出去：编辑器的提交快捷键可能不是回车（可以点一下页面里的「发送」试试）'
+        : '点了发送但站点没有任何反应：请求没有发出（这一下可能被页面上的浮层挡住了，重试一次）')
     }
     // 有些站点没有「停止」按钮（通用适配器就是猜的），识别不到 busy 不算失败，
     // 退回到「正文变化」判断即可，别把一个可用的站点判死。
     void started
+    // 网络侧一旦报出「这条请求结束了」，就是生成**真的**结束了 —— 比「正文两拍没变」硬得多。
+    // 但它只当「可以提前收尾」的信号，不单独决定成败：正文还得非空才算拿到回答。
+    let netDone = false
+    let netBody = ''
+    let netWhy = ''
+    let netBodyFetched = false
+    // 网络侧收尾（2026-11-18）：等这条请求「安静下来」，不等它「正式结束」。
+    // 原因是实测出来的：SSE 在 Chromium 里常以 `net::ERR_ABORTED` 收场（服务端关连接
+    // 而不是按 Content-Length 结束），`loadingFinished` 根本不来、`getResponseBody`
+    // 也取不到东西 —— 但 `dataReceived` 是实的。所以判据改成「有数据 + 之后连续静默」。
+    const netDonePromise = (net && sawNet && sawNet.requestId)
+      ? net.waitDone(sawNet.requestId, 240000, 1400).then((r) => {
+        if (r) { netDone = true; netWhy = r.why; netBody = r.body || '' }
+        return r
+      })
+      : Promise.resolve(null)
     // 阶段二：等生成结束并拿到正文；正文变化中就持续刷新预览。
     // 收尾条件分两种（这是 ChatGPT 能用的关键）：
     //  · 见过 busy 的站点：busy 变 false + 正文连续 3 轮（1.05s）不变 —— 原逻辑不变。
@@ -1100,10 +1382,46 @@
       if (t && t !== baseText && t !== last) { last = t; stable = 0; setAiText(aiRow, t, true) }
       else if (t && t === last) stable++
       if (!sc.busy && last && stable >= need) break
+      // 网络已确认这条请求结束 → 这一轮**一定**结束了，不用再等他慢慢变稳：
+      //  · DOM 抓到东西：连续 2 拍（700ms）不变就收（比 8 拍快，也不会截断）
+      //  · DOM 什么都没有（class 哈希轮换、选择器全空）：直接从原始流捞一次，捞到就收
+      // 这一条是「站点改版但请求没变」时唯一还能出结果的路 —— 也是本轮改动的目的。
+      if (netDone) {
+        if (last && stable >= 2) break
+        if (!last && netBody) {
+          const fromNet = sseText(netBody)
+          if (fromNet) { last = fromNet; setAiText(aiRow, last, true); break }
+        }
+        // 网络已经确定结束了，DOM 与响应体都空 → **这一轮到此为止**。
+        // 不能再等下去：等下去只会拖满 210 秒再报一句含糊的「未抓到回复」，
+        // 而真相此刻已经清楚（站点答完了、文字没落在它能被读到的地方）。
+        if (!last && netWhy === 'quiet' && net && sawNet && sawNet.requestId) {
+          // 静默结束、响应体没随 end 一起带回来 → 主动去取一次（只取一次，别循环打）
+          if (!netBodyFetched) {
+            netBodyFetched = true
+            netBody = await net.fetchBody(sawNet.requestId).catch(() => '')
+            const fromNet = netBody ? sseText(netBody) : ''
+            if (fromNet) { last = fromNet; setAiText(aiRow, last, true); break }
+          }
+        }
+        if (!last) break
+      }
     }
+    // 正文一个节点都没抓到，但网络层有响应体 → 从原始流里捞（2026-11-18）。
+    // 这是最后一道兜底：DOM 契约崩了（class 哈希一轮换、选择器全空）而请求其实成功的情况。
+    // 只有在「旁听确认请求已结束」时才走 —— 半截流里的正文不能当完整回答给用户。
+    if (!last && netDone && netBody) {
+      const fromNet = sseText(netBody)
+      if (fromNet) last = fromNet
+    }
+    // 别让 waitDone 挂着：收尾时把它摘掉（Promise 本身不 await，避免再等一个 240 秒）
+    void netDonePromise
     setAiText(aiRow, last, false)
     if (last) chatPush(eng.id, { role: 'ai', text: last, ts: Date.now() })
-    else throw new Error('未抓到回复（页面结构可能变了）')
+    else if (netDone) throw new Error(netWhy === 'quiet'
+      ? '请求发出去也收全了，但页面上没渲染出正文：站点可能在回答里只放了富媒体（图表/图片），或这次回答的 DOM 结构变了'
+      : '请求已经结束，但正文一个都没取回：站点可能在回答里只放了富媒体（图表/图片），或响应体取不回来')
+    else throw new Error('未抓到回复（页面结构可能变了，也可能是站点没有返回正文）')
     if (liveAct) liveAct.done('已生成 ' + last.length + ' 字')
   }
 

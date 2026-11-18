@@ -809,7 +809,7 @@ OpenLoom 走 `tools/chrome-import.js`（零依赖只读搬运，见下节）。
 
 | kind | 驱动方式 | 发送路径 |
 |---|---|---|
-| `web` | 引擎室 webview 转接（共享登录态） | `sendWeb()`：按 adapter 取 `fill/send/scrape` 三段脚本；`gemini.google.com` 走已验证的 ql-editor 适配器，其余走通用适配器（INPUT_SELECTORS + 猜发送键 + assistant 节点） |
+| `web` | 引擎室 webview 转接（共享登录态） | `sendWeb()`：**网络旁听**（CDP Network 域，判「发出去没有 / 答完没有」）+ 按 adapter 取 `fill/send/scrape` 三段脚本；`gemini.google.com` 走 Quill 实例，`chatgpt.com` 走 ProseMirror 实例，其余走通用适配器。详见「网页通道的三层判据」 |
 | `dsh` | 本机 harness IPC | `sendDsh()` → `dshAsk` |
 | `api` | 自建 API 网关流式（端点/密钥/模型全在本机配置） | `sendGw()` → `gwChat` |
 
@@ -995,6 +995,68 @@ webContents 降频：计时器降频、**渲染管线停摆**（rAF 不回调、
 `~/.workbuddy/binaries/node/workspace/extdeps/node_modules/electron/...`），
 于是**改了十几轮代码，跑的始终是早上 9:37 启动的那个旧实例**。以后重启 OpenLoom 一律先
 `lsof -nP -iTCP:8787 -sTCP:LISTEN` 取真实 PID 再 `kill`，不要靠 `pkill -f` 猜。
+
+### 网页通道的三层判据：网络 → 运行时对象 → DOM（2026-11-18）
+
+**为什么改。** 2026-11-11 之前，抓回复全靠选择器 + 「有没有停止按钮」。这条路在真实站点上
+连错三次（Gemini 改版、ChatGPT 没有停止按钮、Quill 模型与 DOM 不同步），每次的表现都一样：
+**卡在「正在思考」，既不出正文也不报错**。根子不是某个选择器写错了，而是**判据本身选错了**：
+「页面上有没有变」是站点渲染的结果，不是这次事务的状态。
+
+**改成三层，稳定性从高到低，逐层降级**：
+
+| 层 | 读什么 | 稳定性 | 判的是什么 |
+|---|---|---|---|
+| 网络（新） | CDP `Network` 域的 `requestWillBeSent` / `dataReceived` / `loadingFinished` | 最高 | 这次提交**到底发出去没有 / 还在出字没有 / 答完没有** |
+| 运行时对象 | Quill 的 `__quill`、ProseMirror 的 `view.state/dispatch` | 中高 | 内容**真的进到站点的模型里**没有 |
+| DOM 选择器 | `.response-container` / `[class*=MarkdownRoot]` / 停止按钮 | 最低 | 只是兜底 |
+
+**① 网络旁听是只读的。** `Network.enable` + 被动收事件，不拦截、不改写、不重放私有接口
+（页面里 `window.fetch.toString()` 仍是 native code，站点的完整性检查看不出区别）。
+这和 ChatALL 那种「抽 accessToken 从外部重放私有 API」是两件事，别混着用。
+判据里只写**端点路径特征**（`NET_HINTS`：`StreamGenerate|BardChatUi|…`、`/backend-api/conversation|…`），
+不写整条 URL —— 站点换域名不失效。（清单条目也可自带 `netHint` 覆盖。）
+
+**② 但「结束」不能等 `loadingFinished`。** 这是本轮最贵的一条实测：**同一个端点**，
+普通 `fetch(...).then(r => r.text())` 会正常发 `loadingFinished`（响应体取得到，171 字节）；
+改成 `r.body.getReader()` 逐块读（真实站点就是这么做的），事件序列变成
+`start → data×4 → failed(net::ERR_ABORTED)`，而且此后
+`Network.getResponseBody` 永远回 `No data found for resource with given identifier`。
+
+→ 所以收尾判据是 **`Network.dataReceived` 的最后一拍 + 静默时长**（`quietMs` 默认 1400ms），
+不是那个事件、也不是响应体。三个返回理由各有各的说法：
+
+| `waitDone` 返回 | 含义 | 插件怎么反应 |
+|---|---|---|
+| `end` | 站点正常收尾，完整体可取 | 有正文就用正文，没正文才再问一次 `netBody` |
+| `quiet` | 有数据、然后静默（SSE 常态） | DOM 没东西就**主动取一次** `netBody`，还空就**立刻如实报错** |
+| `failed` | 失败且从没来过数据 | 真的没发出去 |
+
+**③ 报错必须说清是「没发出去」还是「发了但没拿回来」。** 以前 210 秒后统一一句
+「未抓到回复（页面结构可能变了）」，把人引到错误的方向。现在三句话分开：
+`请求发出去也收全了，但页面上没渲染出正文…`（quiet）/ `请求已经结束，但正文一个都没取回…`（end）/
+`未抓到回复（页面结构可能变了，也可能是站点没有返回正文）`（网络没结论）。
+
+**④ 填字改走框架自己的 API。** `execCommand` 改的是 DOM 不是模型 —— 实测分叉过
+`modelLen:5541 / domLen:18`。Gemini 现在优先 `el.closest('.ql-container').__quill` 或
+`rich-textarea.__quill` 拿 Quill，`q.setText()` 后用 **`q.getText()` 读回来验证**真的写进去了；
+ChatGPT 沿祖先链找 ProseMirror 的 `view`，用 `tr.replaceWith` 派发事务。都失败才回落 `execCommand`。
+
+**⑤ 发送键找不到时先试回车。** 新增 `ctx.cdpKey(wcId, 'Enter')`：多数编辑器回车就发，
+以前直接抛「该站点可能还没适配」等于把一条能走的路堵死。
+
+**验收（全部离线，三个夹具，未碰任何真实厂商账号）**：
+
+| 场景 | 期望 | 实测 |
+|---|---|---|
+| 网络夹具（正常契约） | 网络确认起止、正文从 DOM 拿 | ✅ 约 4.0s，正文三段完整 |
+| 网络夹具（`?bare=1`：选择器全废但请求正常） | **不是傻等，而是几秒内如实报错** | ✅ 3.2s 报「请求发出去也收全了，但页面上没渲染出正文」 |
+| Gemini 夹具（`?delay=2500`） | 契约不变时行为不变 | ✅ 约 3.6s 落地 |
+| ChatGPT 夹具（无停止按钮） | 靠正文稳定 + 网络双判据收尾 | ✅ 约 1.2s 首字 |
+| 生成中点停止 | 立刻停在「已停止」，不发第二轮 | ✅ |
+
+夹具在 `tools/fake-engines/`（含 `net-contract-server.js`，必须跑在 http 上，
+`file://` 就没有请求可听）。
 
 ### 三条管路各自的断点（2026-11-10，yanhao 报「管路不通」）
 

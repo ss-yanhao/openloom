@@ -191,6 +191,194 @@ ipcMain.handle('wc-unthrottle', (_e, wcId) => {
   })()
 })
 
+// 真实受信按键（CDP Input 域，2026-11-18）。
+// 加它的原因很具体：**发送按钮找不到的时候，消息其实还能发出去** —— 大多数编辑器回车就发。
+// 以前找不到按钮就直接抛「该站点可能还没适配」，等于把一条能走的路堵死。有了这条通道，
+// 发送侧就变成「先看点得到点不到，点不到就回车」，少一类彻底失败。
+// 按键走 CDP 而不是 sendInputEvent，理由和点击一样：屏外 / visibility 受限的 webview 上
+// 后者路由会整批丢失（2026-10-20 实测三连拒）。
+ipcMain.handle('wc-cdp-key', async (_e, wcId, key) => {
+  const wc = webContents.fromId(Number(wcId))
+  if (!wc || wc.isDestroyed()) throw new Error('webview 不存在')
+  const m = CDP_KEYS[String(key || 'Enter')] || CDP_KEYS.Enter
+  try { await cdpSend(wc, 'Emulation.setFocusEmulationEnabled', { enabled: true }) } catch (_e2) {}
+  // keyDown 带 text 才是「真的敲了一个键」；只发 rawKeyDown 不会触发输入法路径的提交逻辑
+  await cdpSendInput(wc, 'Input.dispatchKeyEvent', Object.assign({ type: 'keyDown' }, m))
+  await cdpSendInput(wc, 'Input.dispatchKeyEvent', Object.assign({ type: 'keyUp' }, m))
+  return { ok: true, pressed: String(key || 'Enter'), trusted: true }
+})
+
+// —— 网络层只读观察（2026-11-18）——
+// 为什么需要这一层：抓回复一直靠 DOM 选择器，等于猜对方今天长什么样。而「这条消息有没有
+// 真的发出去」「这个回答有没有结束」这两件事，在**网络请求**上是确定的 —— 一次提交就是
+// 一个请求，回答结束就是这个请求 loadingFinished。所以这里用 CDP 的 Network 域旁听。
+//
+// 三条边界，都是刻意选的：
+//  ① **只读**：不拦截、不改写、不重新发起。页面里 window.fetch.toString() 仍是 native code，
+//     完整性检查看不出任何区别（对比 inject fetch 那条路会留下痕迹）。
+//  ② **不进 Fetch 域**：Fetch 域能拿流式增量，但要暂停请求，代价是可能拖慢页面。这里只要
+//     最终正文，loadingFinished 之后 getResponseBody 就够。
+//  ③ **不做私有接口重放**：那要抽 accessToken 冒充客户端从外部再发一次（ChatALL 走的路），
+//     跨过了「旁听」与「冒充」的边界，还要跟着对抗验证码与风控。不做。
+//
+// 与 DOM 抓取的关系：**两条独立的路，互相做降级**。网络层拿到就用网络层的，拿不到（站点
+// 换了端点、或响应体取不回）就退回 DOM 抓取。一条路断了另一条还能出结果 —— 这正是「坏了
+// 要能喊出来」的落地方式。
+const netWatches = new Map()   // wcId -> { match, sender, requests: Map, startedAt }
+const NET_BODY_CAP = 4 * 1024 * 1024
+
+/** Network 域事件分发（由 cdpSession 的 message 监听转发进来） */
+function netOnEvent(wc, method, params) {
+  const w = netWatches.get(wc.id)
+  if (!w) return
+  const emit = (payload) => {
+    try {
+      if (w.sender && !w.sender.isDestroyed()) {
+        w.sender.send('wc-net:event', Object.assign({ wcId: wc.id }, payload))
+      }
+    } catch (_e) { /* 渲染进程没了就算了 */ }
+  }
+  if (method === 'Network.requestWillBeSent') {
+    const req = params.request || {}
+    const url = String(req.url || '')
+    if (!w.match.test(url)) return
+    w.requests.set(params.requestId, {
+      url, reqMethod: req.method, at: Date.now(), bytes: 0, chunks: 0, lastDataAt: 0,
+    })
+    emit({ kind: 'start', requestId: params.requestId, url, reqMethod: req.method })
+    return
+  }
+  // 收到数据块（2026-11-18）。这是流式响应**唯一可靠**的「还在出字」信号：
+  // SSE 在 Chromium 里常常以 `net::ERR_ABORTED` 收场（服务端关连接而不是按长度结束），
+  // 那时 loadingFinished 根本不来、getResponseBody 也取不到东西。但 dataReceived 是实的：
+  // 来了多少字节、最后一拍是什么时候，都拿得到。于是「结束」可以按「数据静默」来判，
+  // 不依赖响应体能不能取回。
+  if (method === 'Network.dataReceived') {
+    const hit = w.requests.get(params.requestId)
+    if (!hit) return
+    hit.bytes += Number(params.dataLength || 0)
+    hit.chunks += 1
+    hit.lastDataAt = Date.now()
+    emit({ kind: 'data', requestId: params.requestId, url: hit.url, bytes: hit.bytes, chunks: hit.chunks })
+    return
+  }
+  if (method === 'Network.loadingFinished') {
+    const hit = w.requests.get(params.requestId)
+    // 不是我们关心的那条请求（没匹配过 match）→ 直接忽略
+    if (!hit) return
+    w.requests.delete(params.requestId)
+    // 流已结束，所以这次取回的是完整体。SSE 的原文就在里面，解析交给插件里各自的适配器。
+    cdpSend(wc, 'Network.getResponseBody', { requestId: params.requestId }).then((r) => {
+      let text = String((r && r.body) || '')
+      if (r && r.base64Encoded) {
+        try { text = Buffer.from(text, 'base64').toString('utf8') } catch (_e) { /* 保持原样 */ }
+      }
+      if (text.length > NET_BODY_CAP) text = text.slice(0, NET_BODY_CAP)
+      emit({ kind: 'end', requestId: params.requestId, url: hit.url, body: text, bytes: text.length })
+    }).catch((err) => {
+      // 取不回响应体不是致命错误：插件会退回 DOM 抓取，同时这里如实报出原因
+      emit({
+        kind: 'end', requestId: params.requestId, url: hit.url, body: '',
+        error: String((err && (err.message || err.detail)) || err).slice(0, 200),
+      })
+    })
+    return
+  }
+  if (method === 'Network.loadingFailed') {
+    const hit = w.requests.get(params.requestId)
+    if (!hit) return
+    w.requests.delete(params.requestId)
+    const why = String(params.errorText || '')
+    // 流式响应（SSE）在 Chromium 里**不会**报 loadingFinished，经常报成
+    // `net::ERR_ABORTED` —— 因为服务端把连接关了而不是按 Content-Length 结束
+    // （2026-11-18 实测：普通 fetch 报 finished，同样的端点上 getReader() 逐块读就报
+    // ERR_ABORTED）。所以这里不能只发一个 failed 就完事：先试着把已经收到的响应体
+    // 取回来，取到了就当成正常结束照旧吐出去 —— 半截正文也比「什么都没拿到」强，
+    // 而且插件侧会自己判断正文是否完整。
+    cdpSend(wc, 'Network.getResponseBody', { requestId: params.requestId }).then((r) => {
+      let text = String((r && r.body) || '')
+      if (r && r.base64Encoded) {
+        try { text = Buffer.from(text, 'base64').toString('utf8') } catch (_e) { /* 保持原样 */ }
+      }
+      if (text.length > NET_BODY_CAP) text = text.slice(0, NET_BODY_CAP)
+      if (text) emit({ kind: 'end', requestId: params.requestId, url: hit.url, body: text, bytes: text.length })
+      else emit({ kind: 'failed', requestId: params.requestId, url: hit.url, error: why })
+    }).catch(() => {
+      emit({ kind: 'failed', requestId: params.requestId, url: hit.url, error: why })
+    })
+  }
+}
+
+// 开始旁听某个 webContents 的对话请求。
+// match 是一段正则源码（字符串），由插件给出 —— 它比我更清楚这个站点的提交端点长什么样。
+// 只传端点的**路径特征**（如 "/generate" 或 "StreamGenerate"），不要传整条 URL：带域名的
+// 正则会因为站点换域而失效，而路径特征能扛住。
+ipcMain.handle('wc-net-watch', async (e, wcId, opts) => {
+  const wc = webContents.fromId(Number(wcId))
+  if (!wc || wc.isDestroyed()) throw new Error('webview 不存在')
+  const o = opts || {}
+  let match
+  try { match = new RegExp(String(o.match || '.')) } catch (_e2) { match = /./ }
+  // 同一个 wc 重复 watch：更新匹配式与接收方，不重开会话（Network.enable 幂等）
+  const prev = netWatches.get(wc.id)
+  netWatches.set(wc.id, { match, sender: e.sender, requests: new Map(), startedAt: Date.now() })
+  if (!(prev && prev.enabled)) {
+    try { await cdpSend(wc, 'Network.enable', { maxTotalBufferSize: 10 * 1024 * 1024 }) } catch (err) {
+      netWatches.delete(wc.id)
+      throw new Error('打开网络旁听失败：' + String((err && err.message) || err))
+    }
+    const rec = netWatches.get(wc.id)
+    if (rec) rec.enabled = true
+  }
+  // 页面销毁即自动清理，避免 wcId 复用后残留旧 watch
+  try {
+    wc.once('destroyed', () => netWatches.delete(wc.id))
+  } catch (_e2) {}
+  return { ok: true, wcId: wc.id, match: String(match) }
+})
+
+// 停止旁听（不清 Network 域的缓冲，只摘掉分发与匹配）
+ipcMain.handle('wc-net-unwatch', (_e, wcId) => {
+  const id = Number(wcId)
+  const had = netWatches.delete(id)
+  return { ok: true, wcId: id, had: !!had }
+})
+
+// 读一次旁听状态：插件用它回答「我现在到底在等哪几条请求」
+ipcMain.handle('wc-net-state', (_e, wcId) => {
+  const w = netWatches.get(Number(wcId))
+  if (!w) return { ok: true, watching: false, pending: [] }
+  return {
+    ok: true,
+    watching: true,
+    match: String(w.match),
+    pending: [...w.requests.entries()].map(([id, v]) => ({
+      requestId: id, url: v.url, at: v.at, bytes: v.bytes || 0, chunks: v.chunks || 0,
+      lastDataAt: v.lastDataAt || 0,
+    })),
+  }
+})
+
+// 事后取一次响应体（2026-11-18）。quiet 判据只能告诉我们「不再有数据了」，
+// 拿不到正文；这时再问一次「那条请求的响应体还在不在」——还在就能把正文捞回来
+// （站点改版、DOM 里什么都没有时，这是唯一还能出结果的路）。
+// 取不到就如实返回空串：这只是兜底，不是必须成功的路径。
+ipcMain.handle('wc-net-body', async (_e, wcId, requestId) => {
+  const wc = webContents.fromId(Number(wcId))
+  if (!wc || wc.isDestroyed()) return { ok: false, error: 'webview 不存在' }
+  try {
+    const r = await cdpSend(wc, 'Network.getResponseBody', { requestId: String(requestId) })
+    let text = String((r && r.body) || '')
+    if (r && r.base64Encoded) {
+      try { text = Buffer.from(text, 'base64').toString('utf8') } catch (_e) { /* 保持原样 */ }
+    }
+    if (text.length > NET_BODY_CAP) text = text.slice(0, NET_BODY_CAP)
+    return { ok: true, body: text, bytes: text.length, base64: !!(r && r.base64Encoded) }
+  } catch (err) {
+    return { ok: false, error: String((err && (err.message || err.detail)) || err).slice(0, 200) }
+  }
+})
+
 // 网页右键菜单的「动作执行」（2026-10-27）
 // 分工铁律：壳层只负责画菜单（DOM、可配置、可主题化），**一切副作用留在主进程**。
 // 编辑类动作必须走 guest 自己的 cut/copy/paste —— 壳层的 navigator.clipboard 拿到的是
@@ -1581,6 +1769,12 @@ function cdpSession(wc) {
   // 对话框：页面里的 alert/confirm/prompt 会把 JS 线程卡住，连 AX 树都取不到。
   // 所以这里不但要记下来，还要立刻判断「有没有人打算处理」——见 ctrlDlgPolicy。
   wc.debugger.on('message', (_ev, method, params, sessionId) => {
+    // 网络旁听（2026-11-18）：只读，转给 netOnEvent 分发。放在最前面是因为它的事件量最大，
+    // 且与下面那些「一次性状态变化」互不相干，不该被对话框策略拖住。
+    if (method.indexOf('Network.') === 0) {
+      try { netOnEvent(wc, method, params) } catch (_e1) { /* 旁听失败不能影响页面本身 */ }
+      return
+    }
     if (method === 'Page.javascriptDialogOpening') {
       sess.dialogs.push({ type: params.type, message: params.message, at: Date.now(), url: params.url })
       // 唤醒所有在等「输入事件有没有触发对话框」的调用方

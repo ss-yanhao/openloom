@@ -7806,10 +7806,34 @@
       cdpClick: (wcId, x, y) => {
         try { return window.shellBridge.cdpClick(wcId, x, y) } catch (_e) { return Promise.resolve({ ok: false }) }
       },
+      // 真实受信按键（2026-11-18）：发送键找不到时的兜底。多数编辑器回车就发，
+      // 这条路不依赖按钮存在 / 位置 / 本地化文案，能消掉一类「彻底发不出去」。
+      cdpKey: (wcId, key) => {
+        try { return window.shellBridge.cdpKey(wcId, key || 'Enter') } catch (_e) { return Promise.resolve({ ok: false }) }
+      },
       // 关掉某 webContents 的后台节流（2026-11-11）：屏外常驻的引擎室不关节流，渲染管线
       // 就会停摆 —— 消息发得出去、正文永不落地。运行期生效，不重建 webview、不抢焦点。
       unthrottle: (wcId) => {
         try { return window.shellBridge.unthrottle(wcId) } catch (_e) { return Promise.resolve({ ok: false }) }
+      },
+      // 网络层只读旁听（2026-11-18）：用 CDP Network 域看「提交发出去了没有 / 回答结束没有」，
+      // 顺手把站点自己的 SSE 原文拿回来。只读、不拦截、不改写、不重放私有接口 ——
+      // 页面里 window.fetch.toString() 仍然显示 native code，完整性检查看不出区别。
+      // match 传的是端点**路径特征**的正则源码，不是整条 URL（换域名不会失效）。
+      netWatch: (wcId, opts) => {
+        try { return window.shellBridge.netWatch(wcId, opts || {}) } catch (_e) { return Promise.resolve({ ok: false }) }
+      },
+      netUnwatch: (wcId) => {
+        try { return window.shellBridge.netUnwatch(wcId) } catch (_e) { return Promise.resolve({ ok: false }) }
+      },
+      netState: (wcId) => {
+        try { return window.shellBridge.netState(wcId) } catch (_e) { return Promise.resolve({ ok: false, watching: false, pending: [] }) }
+      },
+      netBody: (wcId, requestId) => {
+        try { return window.shellBridge.netBody(wcId, requestId) } catch (_e) { return Promise.resolve({ ok: false }) }
+      },
+      onNetEvent: (cb) => {
+        try { return window.shellBridge.onNetEvent(cb) || (() => {}) } catch (_e) { return () => {} }
       },
       sendToWebview: (wv, channel, ...args) => { try { wv.send(channel, ...args) } catch (_e) {} },
       captureActive: (opts) => {
