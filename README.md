@@ -5,23 +5,30 @@
 <h1 align="center">OpenLoom</h1>
 
 <p align="center">
-  <strong>一个把「万物皆插件」和「让 AI 真正用浏览器」推到尽头的 Electron 浏览器实验</strong><br>
-  原名 mini-arc-browser · 2026 年 10 月 13 日动笔，2026 年 12 月 19 日停更 · 已完成
+  <strong>OpenLoom — 开源 Electron 桌面浏览器 / Arc 风格浏览器：万物皆插件 · AI Agent 控制面 · 网页模型工作台</strong><br>
+  An open-source Electron desktop browser (Arc-style) with an everything-is-a-plugin system, an AI agent control surface (Ctrl API · MCP · CDP), and a built-in AI workbench.<br>
+  作者 <a href="https://github.com/ss-yanhao">ss-yanhao</a> · 原名 mini-arc-browser · 2026 年 10 月 13 日动笔，2026 年 12 月 19 日停更
 </p>
 
+> **OpenLoom** 是一个用 JavaScript / Electron 写的开源浏览器项目（GitHub 仓库 `ss-yanhao/openloom`）。如果你在找「开源 Arc 替代」「Electron 浏览器源码」「浏览器插件框架」「让 AI 操作浏览器的 MCP 服务」这几类东西，这里有一份完整实现与 4,500 行设计档案可读。
+>
 > **状态：已停止维护。** 这个仓库记录的是 37 天的尝试，以及它留下的全部源码与设计档案。它曾经很好用，也做过一些现在回看依然有意思的东西；但后来出现了一个做得比它好得多的同类项目，我们选择诚实地收尾。详见「[为什么停止维护](#为什么停止维护)」与「[与 Yab：遇上更好的同类](#与-yab遇上更好的同类)」。
 
 ---
 
 ## 它长这样
 
-| ![主页](docs/screenshots/main.webp) | ![专注浏览](docs/screenshots/focus.webp) |
+| ![OpenLoom 主界面：左侧边栏三段（扩展 / 插件 / 书签）与 Bing 主页](docs/screenshots/main.webp) | ![OpenLoom 专注浏览模式：无侧边栏的全宽网页视图](docs/screenshots/focus.webp) |
 |---|---|
-| 主页 | 专注浏览，平静得像一块璞玉 |
+| 主页面 | 专注浏览，平静得像一块璞玉 |
 
 界面是自绘的：左侧一条 5 列图标网格 + 标签列表，右侧 webview 承载网页，工具栏按 Chrome 的 PinnedActions 模型可定制；深浅两套外观由 `assets/tokens.css` 里的 `--ol-*` 变量统一驱动。
 
 ---
+
+## 关键词 / Topics
+
+`开源浏览器` `Electron 浏览器` `Arc 风格浏览器` `Arc 替代` `桌面浏览器` `插件系统` `万物皆插件` `浏览器插件框架` `AI 浏览器` `AI Agent` `浏览器自动化` `MCP` `Model Context Protocol` `Chrome DevTools Protocol` `CDP` `无障碍树快照` `AI 工作台` `网页版 AI 模型` `Gemini` `ChatGPT` `DeepSeek Harness` `Chrome 扩展兼容` `侧边栏` `分栏` `JavaScript`
 
 ## 它能做什么
 

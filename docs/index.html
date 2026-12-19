@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenLoom — 开源 Electron 桌面浏览器 / Arc 风格浏览器 · 万物皆插件 · AI Agent 控制面</title>
+<meta name="description" content="OpenLoom 是一个用 Electron 写的开源桌面浏览器（Arc 风格）：万物皆插件的插件系统、可被本机 Agent 驱动的 Ctrl API 与 MCP 控制面、CDP 无障碍树快照、以及能接 Gemini / ChatGPT / 本地模型 / API 网关的 AI 工作台。GPL-3.0，已停止维护，源码与设计档案公开可读。作者 ss-yanhao。">
+<meta name="keywords" content="OpenLoom,开源浏览器,Electron 浏览器,Arc 浏览器,Arc 风格浏览器,Arc 替代,桌面浏览器,插件系统,万物皆插件,浏览器插件框架,AI 浏览器,AI Agent,浏览器自动化,MCP,Model Context Protocol,Chrome DevTools Protocol,CDP,无障碍树快照,AI 工作台,网页版 AI 模型,Gemini,ChatGPT,DeepSeek Harness,Chrome 扩展,侧边栏,分栏,GitHub,ss-yanhao,mini-arc-browser">
+<meta name="author" content="ss-yanhao">
+<meta name="robots" content="index,follow">
+<link rel="canonical" href="https://ss-yanhao.github.io/openloom/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="OpenLoom">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:title" content="OpenLoom — 开源 Electron 桌面浏览器 · 万物皆插件 · AI Agent 控制面">
+<meta property="og:description" content="一个用 Electron 写的开源 Arc 风格浏览器：插件系统、Ctrl API / MCP、CDP 无障碍树快照、AI 工作台。源码与 4,500 行设计档案公开可读。">
+<meta property="og:url" content="https://ss-yanhao.github.io/openloom/">
+<meta property="og:image" content="https://ss-yanhao.github.io/openloom/screenshots/main.webp">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="OpenLoom — 开源 Electron 桌面浏览器">
+<meta name="twitter:description" content="万物皆插件 · AI Agent 控制面 · 网页模型 AI 工作台。GPL-3.0，已停止维护。">
+<meta name="twitter:image" content="https://ss-yanhao.github.io/openloom/screenshots/main.webp">
+<link rel="icon" type="image/png" href="https://ss-yanhao.github.io/openloom/screenshots/main.webp">
+<style>
+  :root { color-scheme: light dark; --ink:#1d1d1f; --muted:#6e6e73; --bg:#fbfbfd; --card:#ffffff; --line:#e5e5ea; --accent:#0a84ff; }
+  @media (prefers-color-scheme: dark) { :root { --ink:#f5f5f7; --muted:#a1a1a6; --bg:#111113; --card:#1c1c1e; --line:#2c2c2e; --accent:#64a8ff; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 16px/1.65 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width: 1040px; margin: 0 auto; padding: 32px 20px 80px; }
+  header { text-align:center; padding: 24px 0 8px; }
+  header img.icon { width: 104px; height: 104px; border-radius: 24px; box-shadow: 0 8px 30px rgba(0,0,0,.18); }
+  h1 { font-size: 2.1rem; margin: 14px 0 6px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); max-width: 720px; margin: 0 auto; }
+  .badges { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin: 18px 0 6px; }
+  .badge { display:inline-block; padding: 4px 12px; border-radius: 999px; background: var(--card); border:1px solid var(--line); font-size: 13px; color: var(--muted); text-decoration:none; }
+  a { color: var(--accent); }
+  h2 { font-size: 1.45rem; margin: 48px 0 14px; padding-top: 8px; border-top: 1px solid var(--line); }
+  h3 { font-size: 1.08rem; margin: 22px 0 6px; }
+  .shot { display:block; width:100%; height:auto; border-radius: 14px; border:1px solid var(--line); margin: 10px 0 4px; box-shadow: 0 10px 30px rgba(0,0,0,.08); }
+  .cap { color: var(--muted); font-size: 14px; margin: 0 0 18px; text-align:center; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin: 14px 0; }
+  .card { background: var(--card); border:1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
+  .card h3 { margin-top:0; }
+  .card p { margin: 6px 0 0; color: var(--muted); font-size: 14.5px; }
+  pre { background: var(--card); border:1px solid var(--line); border-radius: 12px; padding: 14px 16px; overflow:auto; font-size: 13px; line-height:1.55; }
+  table { width:100%; border-collapse: collapse; margin: 12px 0; font-size: 14.5px; }
+  th, td { border:1px solid var(--line); padding: 8px 10px; text-align:left; vertical-align: top; }
+  th { background: var(--card); }
+  footer { margin-top: 56px; padding-top: 18px; border-top:1px solid var(--line); color: var(--muted); font-size: 13.5px; }
+  details { background: var(--card); border:1px solid var(--line); border-radius: 12px; padding: 12px 16px; margin: 10px 0; }
+  summary { cursor:pointer; font-weight: 600; }
+</style>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "OpenLoom",
+  "alternateName": "mini-arc-browser",
+  "url": "https://ss-yanhao.github.io/openloom/",
+  "codeRepository": "https://github.com/ss-yanhao/openloom",
+  "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+  "operatingSystem": "macOS",
+  "applicationCategory": "DesktopApplication",
+  "applicationSubCategory": "Web Browser",
+  "description": "OpenLoom 是一个用 Electron 写的开源桌面浏览器（Arc 风格），主打万物皆插件的插件系统、AI Agent 控制面（Ctrl API / MCP / CDP 无障碍树快照）与网页模型 AI 工作台。",
+  "inLanguage": "zh-CN",
+  "author": { "@type": "Person", "name": "ss-yanhao", "url": "https://github.com/ss-yanhao" },
+  "keywords": "OpenLoom, 开源浏览器, Electron 浏览器, Arc 风格浏览器, 插件系统, AI Agent, MCP, CDP, AI 工作台",
+  "screenshot": "https://ss-yanhao.github.io/openloom/screenshots/main.webp",
+  "softwareVersion": "0.3.0",
+  "isBasedOn": "https://www.electronjs.org/"
+}
+</script>
+</head>
+<body>
+<main>
+<header>
+  <img class="icon" src="https://ss-yanhao.github.io/openloom/screenshots/main.webp" alt="OpenLoom 图标">
+  <h1>OpenLoom</h1>
+  <p class="sub">一个用 <strong>Electron</strong> 写的<strong>开源桌面浏览器</strong>（Arc 风格）：<strong>万物皆插件</strong>的插件系统 · 能被本机 Agent 驱动的 <strong>Ctrl API / MCP</strong> 控制面 · <strong>CDP 无障碍树快照</strong> · 以及能接 <strong>Gemini / ChatGPT / DeepSeek Harness / API 网关</strong> 的 AI 工作台。</p>
+  <div class="badges">
+    <a class="badge" href="https://github.com/ss-yanhao/openloom">GitHub 源码</a>
+    <span class="badge">GPL-3.0</span>
+    <span class="badge">Electron 44</span>
+    <span class="badge">JavaScript</span>
+    <span class="badge">macOS</span>
+    <span class="badge">已停止维护</span>
+  </div>
+  <p class="sub">作者 <a href="https://github.com/ss-yanhao">ss-yanhao</a> · 原名 mini-arc-browser · 2026-10-13 动笔，2026-12-19 停更</p>
+</header>
+
+<h2>界面预览</h2>
+<img class="shot" src="screenshots/main.webp" alt="OpenLoom 主页面：左侧三段式侧边栏（扩展 / 插件 / 书签）与 Bing 主页" loading="lazy">
+<p class="cap">主页面</p>
+<img class="shot" src="screenshots/focus.webp" alt="OpenLoom 专注浏览模式：无侧边栏的全宽网页" loading="lazy">
+<p class="cap">专注浏览，平静得像一块璞玉</p>
+
+<h2>它能做什么</h2>
+<div class="grid">
+  <div class="card"><h3>标签 · 窗口 · 分栏</h3><p>三栏 / 两栏分栏、Little Arc 小窗、会话恢复、地址栏点进即全选、页内查找、下载管理、自定义快捷键。</p></div>
+  <div class="card"><h3>三段式侧边栏</h3><p>扩展 / 插件 / 书签各一段，默认收起成一行、超过 5 个才出现折叠箭头，可拖动排序、可右键定制。</p></div>
+  <div class="card"><h3>万物皆插件</h3><p>书签、网页深色、翻译、截图、DeepSeek Harness 启动器、稍后读 LaterOn、AI 工作台都是插件，走同一套 <code>OpenLoom.register()</code> 契约。</p></div>
+  <div class="card"><h3>AI 工作台</h3><p>同一块面板接三类引擎：网页模型（Gemini / ChatGPT，复用登录态）、本机 DeepSeek Harness、OpenAI 兼容 API 网关。</p></div>
+  <div class="card"><h3>Agent 控制面</h3><p>只绑 <code>127.0.0.1:8787</code> 的 Ctrl API + 内置 13 个 <code>ol_*</code> 工具的 MCP Streamable HTTP 服务 + <code>arcctl.js</code> 命令行。</p></div>
+  <div class="card"><h3>无障碍树快照</h3><p>CDP <code>Accessibility.getFullAXTree</code> 逐 frame 合并成 <code>@N</code> 引用；点击/填充走 CDP 真事件，穿透 Shadow DOM 与跨域 iframe。</p></div>
+  <div class="card"><h3>所有权 handoff / takeover</h3><p>标签 owner 分 agent / user，交还后 agent 读写一律 409 <code>OL_TAB_HANDED_OFF</code>——验证码、登录、支付由人来做。</p></div>
+  <div class="card"><h3>本机密码库 · Chrome 扩展 · 数据迁移</h3><p>safeStorage 整库加密；<code>electron-chrome-extensions</code> 加载本地扩展；<code>tools/chrome-import.js</code> 迁移书签/历史/Cookie。</p></div>
+</div>
+
+<h2>架构速览</h2>
+<pre>Electron 主进程 (main.js)
+├─ BrowserWindow · 扩展系统 · 加密密钥库 · Ctrl API 127.0.0.1:8787 · POST /mcp
+壳层渲染进程 (index.html + preload.js)
+├─ 侧边栏三段 / 标签 / 分栏 / 命令面板 / 设置页
+├─ plugins/registry.js → 插件注册 · 槽位 SLOTS · ctx 白名单 · 资源回收
+plugins/*.js → 书签 / 深色 / 翻译 / 截图 / dsh / LaterOn / AI 工作台
+guest &lt;webview&gt; × N → 网页 · 站点图标 · 自动填充 · 扩展 preload · CDP 控制面</pre>
+
+<h2>插件系统：如何写一个插件</h2>
+<p>契约全文见 <a href="https://github.com/ss-yanhao/openloom/blob/main/PLUGIN-SPEC.md">PLUGIN-SPEC.md</a>，槽位与宿主 API 的真相源是 <a href="https://github.com/ss-yanhao/openloom/blob/main/plugins/registry.js">plugins/registry.js</a>。一个插件就是一个 <code>.js</code> 文件加 <code>OpenLoom.register({...})</code>：</p>
+<pre>OpenLoom.register({
+  id: 'hello', name: '打招呼', icon: 'zap', color: '#0a84ff',
+  slots: ['grid', 'palette'], permissions: [],
+  run(ctx) { ctx.notify('你好，' + new URL(ctx.getActiveURL()).host) },
+})</pre>
+<table>
+  <tr><th>槽位</th><th>形态</th></tr>
+  <tr><td><code>grid</code></td><td>侧边栏插件网格（5 列图标格，可拖动排序，右键定制）</td></tr>
+  <tr><td><code>palette</code></td><td>命令面板「命令」分区（⌘K）</td></tr>
+  <tr><td><code>sidebar-panel</code></td><td>插件自绘 UI 的抽屉面板 <code>renderPanel(el, ctx)</code></td></tr>
+  <tr><td><code>toolbar</code></td><td>可钉选到工具栏的 action</td></tr>
+</table>
+<p>已知短板：权限 <code>manifest.permissions</code> 在 v1 <strong>仅声明、运行时不强制</strong>，插件与壳层同 realm——所以本仓库只适合读，不建议装来路不明的插件。</p>
+
+<h2>快速运行</h2>
+<pre>git clone https://github.com/ss-yanhao/openloom.git
+cd openloom
+npm install
+npm start        # 等价于 electron . ；macOS 也可用 ./start.sh</pre>
+<p>依赖：macOS（唯一实际验收的平台）、Node.js 与 npm、Electron ^44.0.0（开发时实测 44.7.0）。首次启动会在 <code>userData</code> 下建配置目录（目录名沿用旧的 <code>mini-arc-browser</code>，避免丢数据）。</p>
+
+<h2>经验与教训</h2>
+<ul>
+  <li><strong>先问判据对不对。</strong> 别拿页面变没变去判请求发完没有，CDP 网络层才是真信号；SSE 流不一定以 <code>loadingFinished</code> 收尾。</li>
+  <li><strong>先验证再改。</strong> 动手前确认测的是正在跑的进程、API 实际返回什么；修完要能白盒反证。</li>
+  <li><strong>权限第一天就得强制。</strong> 声明不是隔离；声明与强制分开是后补不上的。</li>
+  <li><strong>壳层早拆，真相源唯一。</strong> 9,688 行的 <code>index.html</code> 迟早要还。</li>
+  <li><strong>离线夹具必须有，且要复刻真契约。</strong> 别拿真实站点反复试探，会被风控。</li>
+  <li><strong>配置和密钥别进仓库。</strong> 密钥与本机路径落 <code>userData</code>。</li>
+</ul>
+
+<h2>与 Yab：遇上更好的同类</h2>
+<p>做了 37 天，准备公开这个仓库时遇见了 <a href="https://github.com/yetanotherbrowser/yab">Yab（Yet Another Browser）</a>——一个 Apache-2.0 的原生 macOS Swift 浏览器，默认 WebKit、Apple silicon 上可按标签切 CEF Chromium，自带 Agent，插件 Boost 分 Look / Page / Tool / App 四档权限。同样的判断、差不多的时间，它把路线图里的东西做完了。说不懊恼是假的，但也挺高兴：<strong>好的点子总是心有灵犀，撞车说明方向没跑偏</strong>。想找能日常用的开源同类，请去用 Yab；这个仓库留着当设计档案和踩坑记录。</p>
+
+<h2>为什么停止维护</h2>
+<p>2026-11-18 的提交 <code>8c805bb</code> 是最后一次改动（AI 工作台判据从 DOM 换到网络层）；2026-12-19 决定停更。本仓库不再维护、不提供更新与二进制发布，只作为历史参考、GPL-3.0 许可下的学习与复用材料保留。完整决策记录见 <a href="https://github.com/ss-yanhao/openloom/blob/main/DESIGN.md">DESIGN.md</a>（4,500 行）。</p>
+
+<h2>常见问题</h2>
+<details><summary>OpenLoom 用什么内核、什么框架？</summary><p>Electron（Chromium 内置）+ 原生 HTML/CSS/JS 壳层，无 UI 框架、无构建步骤。不是自研内核，也不是 Ce/CEF 的原生 Swift 应用。</p></details>
+<details><summary>OpenLoom 和同名项目有什么关系？</summary><p>本项目是 <code>ss-yanhao/openloom</code>（Electron 浏览器实验，原名 mini-arc-browser）。GitHub 上还有做录屏、代码编辑器、OpenCode harness 的其它叫 OpenLoom 的项目，均与本项目无关。</p></details>
+<details><summary>它能被 AI Agent 控制吗？</summary><p>能。主进程内置只绑 127.0.0.1:8787 的 Ctrl API 与 MCP Streamable HTTP 服务，提供 13 个 <code>ol_*</code> 工具（状态、快照、点击、填充、读文本、运行批处理、截图、交接所有权等），插件声明 <code>tools</code> 后自动摊平进 MCP。</p></details>
+<details><summary>为什么仓库叫 openloom 而 package.json 还叫 mini-arc-browser？</summary><p><code>package.json</code> 的 name 决定 <code>app.getPath('userData')</code> 的目录名；改名会让已安装用户丢登录态与设置，所以这个字段和 <code>miniarc.*</code> 存储键保留旧名。</p></details>
+
+<footer>
+  <p><a href="https://github.com/ss-yanhao/openloom">github.com/ss-yanhao/openloom</a> · GPL-3.0 · © 2026 ss-yanhao · OpenLoom（原名 mini-arc-browser）· 静态页面由仓库 <code>docs/</code> 发布</p>
+</footer>
+</main>
+</body>
+</html>
