@@ -1,6 +1,7 @@
 {
   "name": "mini-arc-browser",
   "version": "0.3.0",
+  "license": "GPL-3.0-only",
   "description": "OpenLoom（原名 mini-arc-browser）：开源 Arc 风格浏览器，万物皆插件。name 字段保留旧名以维持 userData 数据目录不变，避免丢失用户数据",
   "main": "main.js",
   "scripts": {
